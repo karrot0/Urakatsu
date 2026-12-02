@@ -325,6 +325,22 @@ class Gradient(BaseModel):
     stops: list[GradientStop]
 
 
+class DropShadow(BaseModel):
+    """Directional shadow behind the text (and any borders), blurred by ``blur`` pixels."""
+
+    dx: float = 0.0
+    dy: float = 0.0
+    blur: float = 0.0
+    color: tuple[int, int, int, int] = (0, 0, 0, 192)
+
+
+class OuterGlow(BaseModel):
+    """Soft halo around the text (and any borders), reaching ``radius`` pixels outward."""
+
+    radius: float = 0.0
+    color: tuple[int, int, int, int] = (255, 255, 255, 192)
+
+
 class Typography(Component):
     KIND: ClassVar[str] = "dev.koharu.text.typography"
     origin: Origin = Field(default_factory=UserOrigin)
@@ -342,22 +358,39 @@ class Typography(Component):
     stroke_width: Optional[float] = None
     alignment: Optional[TextAlignment] = None
     writing_mode: Optional[WritingMode] = None
-    # Not in Koharu: gradients over the fill and the border (Photoshop's layer styles).
+    # Not in Koharu: gradients over the fill and the border, outer border, shadow and glow (Photoshop's layer styles).
     fill_gradient: Optional[Gradient] = None
     stroke_gradient: Optional[Gradient] = None
+    outer_stroke_color: Optional[tuple[int, int, int, int]] = None
+    outer_stroke_width: Optional[float] = None
+    outer_stroke_gradient: Optional[Gradient] = None
+    drop_shadow: Optional[DropShadow] = None
+    outer_glow: Optional[OuterGlow] = None
     extensions: dict[str, str] = Field(default_factory=dict)
 
 
 class LetteringStyle(Component):
-    """The style the lettering stage placed a text layer in, and the weight it set it at when its
-    source is heavier than the book's dialogue. A component of its own, not fields of
-    ``Typography``, which detection or the user owns: the stage can place it again without
-    touching either, and what the typography sets itself wins over it."""
+    """The style the lettering stage placed a text layer in, its weight when heavier than the book's
+    dialogue, and any stylized fill, borders, shadow or glow the reader extracted. A component of
+    its own, not fields of ``Typography``, which detection or the user owns: the stage can place it
+    again without touching either, and what a user-authored ``Typography`` sets wins over it."""
 
     KIND: ClassVar[str] = "dev.urakatsu.text.lettering"
     origin: Origin = Field(default_factory=UserOrigin)
     style: str
     font_weight: Optional[int] = None
+    color: Optional[tuple[int, int, int, int]] = None
+    fill_gradient: Optional[Gradient] = None
+    stroke_color: Optional[tuple[int, int, int, int]] = None
+    stroke_width: Optional[float] = None
+    stroke_gradient: Optional[Gradient] = None
+    outer_stroke_color: Optional[tuple[int, int, int, int]] = None
+    outer_stroke_width: Optional[float] = None
+    outer_stroke_gradient: Optional[Gradient] = None
+    drop_shadow: Optional[DropShadow] = None
+    outer_glow: Optional[OuterGlow] = None
+    source_em_px: Optional[float] = None
+    source_styles: list["TextStyle"] = Field(default_factory=list)
 
 
 # ---- groups (components/groups.rs) ---------------------------------------------------------------
@@ -386,6 +419,8 @@ class SourceText(Component):
     KIND: ClassVar[str] = "dev.koharu.text.source"
     text: Authored[str]
     language: Optional[str] = None
+    # Rich text spans detected on the source lettering, carried across translation via style tags.
+    styles: list["TextStyle"] = Field(default_factory=list)
 
     def get_origin(self) -> Optional[Origin]:
         return self.text.origin
@@ -423,6 +458,10 @@ class TextStyle(BaseModel):
         scale = None if self.scale is None or abs(self.scale - 1.0) < 1e-6 else min(max(self.scale, MIN_TEXT_SCALE), MAX_TEXT_SCALE)
         gradient = self.gradient.model_dump_json() if self.gradient is not None and len(self.gradient.stops) >= 2 else None
         return (self.bold, self.italic, self.underline, self.strikethrough, self.color, self.font or None, scale, gradient)
+
+
+SourceText.model_rebuild()
+LetteringStyle.model_rebuild()
 
 
 def normalize_text_styles(styles: list[TextStyle], length: int) -> list[TextStyle]:

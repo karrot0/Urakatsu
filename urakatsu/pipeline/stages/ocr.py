@@ -13,10 +13,12 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
+import numpy as np
 from PIL import Image
 
 from urakatsu.providers.base import OcrProvider, Provider
 from urakatsu.providers.ocr._common import is_whitespace
+from urakatsu.pipeline.glyphs import blank_other_glyphs, page_glyph_masks
 from urakatsu.pipeline.scope import geometry_extents
 from urakatsu.scene import components as c
 from urakatsu.scene import Relations
@@ -66,8 +68,7 @@ def trim_runaway(text: str) -> str:
     return text[:MAX_OCR_CHARS]
 
 
-def crop(source: Image.Image, geometry: c.Geometry) -> Image.Image:
-    """``ocr.rs`` ``crop``: floor the minimum, ceil the maximum, clamp to the image."""
+def crop_bounds(source: Image.Image, geometry: c.Geometry) -> tuple[int, int, int, int]:
     extents = geometry_extents(geometry)
     if extents is None:
         raise ValueError("geometry is empty")
@@ -78,7 +79,12 @@ def crop(source: Image.Image, geometry: c.Geometry) -> Image.Image:
     bottom = min(max(math.ceil(max_y), 0), source.height)
     if right <= x or bottom <= y:
         raise ValueError("geometry does not overlap the image")
-    return source.crop((x, y, right, bottom))
+    return x, y, right, bottom
+
+
+def crop(source: Image.Image, geometry: c.Geometry) -> Image.Image:
+    """``ocr.rs`` ``crop``: floor the minimum, ceil the maximum, clamp to the image."""
+    return source.crop(crop_bounds(source, geometry))
 
 
 def _text_direction(geometry: c.Geometry) -> c.TextDirection:
@@ -121,12 +127,21 @@ class OcrStage(StageProcessor):
         if source is None:
             raise ValueError(f"page {input.page} has no source image")
 
-        # ocr.rs crops every text region before it looks at its recognition relations.
+        # ocr.rs crops every text region before it looks at its recognition relations, blanking
+        # other blocks' glyph masks in each crop's median colour so nearby blocks never bleed in.
         targets = self._targets(input)
+        glyphs = page_glyph_masks(input.scene, input.page, input.images) if targets else []
         crops: dict[str, Image.Image] = {}
         for target in targets:
             if target.region not in crops:
-                crops[target.region] = crop(source, target.geometry)
+                left, top, right, bottom = crop_bounds(source, target.geometry)
+                region_crop = source.crop((left, top, right, bottom))
+                if glyphs:
+                    rgb = np.asarray(region_crop.convert("RGB"), dtype=np.uint8)
+                    blanked = blank_other_glyphs(rgb, (left, top), target.region, glyphs)
+                    if blanked is not rgb:
+                        region_crop = Image.fromarray(blanked, mode="RGB")
+                crops[target.region] = region_crop
         texts = await provider.recognize([crops[target.region] for target in targets]) if targets else []
 
         model = generation(PRODUCER, provider.id)

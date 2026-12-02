@@ -110,9 +110,11 @@ def test_font_weights_mark_the_fonts_whose_names_state_none():
 
 def test_the_font_reader_is_registered_for_the_lettering_stage():
     from urakatsu.core.registry import DEFAULTS, registry
+    from urakatsu.providers.lettering.stylenet import StyleNetLetteringProvider
 
-    assert registry.get(Stage.LETTERING, DEFAULTS[Stage.LETTERING]) is YuzuMarkerFontDetection
-    assert PipelineConfig().provider_for(Stage.LETTERING) == YuzuMarkerFontDetection.id
+    assert registry.get(Stage.LETTERING, DEFAULTS[Stage.LETTERING]) is StyleNetLetteringProvider
+    assert PipelineConfig().provider_for(Stage.LETTERING) == StyleNetLetteringProvider.id
+    assert registry.get(Stage.LETTERING, YuzuMarkerFontDetection.id) is YuzuMarkerFontDetection
     assert [source.filename for source in YuzuMarkerFontDetection.weight_sources()] == ["model.safetensors", "kernels.json", "fonts.json"]
 
 
@@ -473,7 +475,7 @@ def test_a_run_goes_on_without_lettering_when_its_font_reader_cannot_run(tmp_pat
 def test_config_carries_lettering_and_the_styles():
     config = PipelineConfig()
     message = convert.config_to_proto(config)
-    assert message.lettering == "match" and message.lettering_model == "yuzumarker-font-detection"
+    assert message.lettering == "match" and message.lettering_model == "urakatsu-styler"
     assert json.loads(message.styles_json)["rounded"]["Latn"] == {"family": "Anime Ace 3 BB", "italic": True}
     assert message.styles_json == message.default_styles_json
 
@@ -482,7 +484,7 @@ def test_config_carries_lettering_and_the_styles():
     styles["mincho"]["Latn"] = {}  # a face that sets nothing is dropped
     message.styles_json, message.lettering, message.font_families[:] = json.dumps(styles), "off", ["Arial"]
     updated = convert.config_from_proto(message, config)
-    assert updated.lettering.mode == "off" and updated.lettering.model == "yuzumarker-font-detection"
+    assert updated.lettering.mode == "off" and updated.lettering.model == "urakatsu-styler"
     assert updated.typesetting.styles["gothic"]["Latn"] == StyleFace(family="BadaBoom BB", weight=700)
     assert "Latn" not in updated.typesetting.styles["mincho"]
     assert updated.typesetting.font_families == ["Arial"]

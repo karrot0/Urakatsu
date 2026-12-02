@@ -598,6 +598,47 @@ class Edit:
                     update={
                         "size": type_.size * uniform if type_.size is not None else None,
                         "stroke_width": type_.stroke_width * uniform if type_.stroke_width is not None else None,
+                        "outer_stroke_width": type_.outer_stroke_width * uniform if type_.outer_stroke_width is not None else None,
+                        "drop_shadow": (
+                            type_.drop_shadow.model_copy(
+                                update={
+                                    "dx": type_.drop_shadow.dx * sx,
+                                    "dy": type_.drop_shadow.dy * sy,
+                                    "blur": type_.drop_shadow.blur * uniform,
+                                }
+                            )
+                            if type_.drop_shadow is not None
+                            else None
+                        ),
+                        "outer_glow": (
+                            type_.outer_glow.model_copy(update={"radius": type_.outer_glow.radius * uniform})
+                            if type_.outer_glow is not None
+                            else None
+                        ),
+                    }
+                )
+            if (lstyle := parts.get(c.LetteringStyle.KIND)) is not None:
+                parts[c.LetteringStyle.KIND] = lstyle.model_copy(
+                    update={
+                        "source_em_px": lstyle.source_em_px * uniform if lstyle.source_em_px is not None else None,
+                        "stroke_width": lstyle.stroke_width * uniform if lstyle.stroke_width is not None else None,
+                        "outer_stroke_width": lstyle.outer_stroke_width * uniform if lstyle.outer_stroke_width is not None else None,
+                        "drop_shadow": (
+                            lstyle.drop_shadow.model_copy(
+                                update={
+                                    "dx": lstyle.drop_shadow.dx * sx,
+                                    "dy": lstyle.drop_shadow.dy * sy,
+                                    "blur": lstyle.drop_shadow.blur * uniform,
+                                }
+                            )
+                            if lstyle.drop_shadow is not None
+                            else None
+                        ),
+                        "outer_glow": (
+                            lstyle.outer_glow.model_copy(update={"radius": lstyle.outer_glow.radius * uniform})
+                            if lstyle.outer_glow is not None
+                            else None
+                        ),
                     }
                 )
 

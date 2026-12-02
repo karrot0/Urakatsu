@@ -77,7 +77,7 @@ STYLE_USES: dict[str, str] = {
 }
 
 # The scripts a style names a face for, as ISO 15924 codes.
-SCRIPTS: tuple[str, ...] = ("Latn", "Cyrl", "Grek", "Hans", "Hant", "Jpan")
+SCRIPTS: tuple[str, ...] = ("Latn", "Cyrl", "Grek", "Hans", "Hant", "Jpan", "Kore")
 
 
 def group(style: str) -> str:
@@ -165,7 +165,20 @@ def default_styles() -> StyleTable:
         "brush": _named("CRＣ＆Ｇ由紀葉太楷書体"),
         "design": _named("FOT-スランプ Std"),
     }
-    columns = {"Latn": latin, "Cyrl": cyrillic, "Grek": cyrillic, "Hans": simplified, "Hant": traditional, "Jpan": japanese}
+    korean = {
+        "antique": _named("Adobe 고딕 Std"),
+        "mincho": _named("Adobe 명조 Std"),
+        "handwriting": _named("瀬戸フォント"),
+    }
+    columns = {
+        "Latn": latin,
+        "Cyrl": cyrillic,
+        "Grek": cyrillic,
+        "Hans": simplified,
+        "Hant": traditional,
+        "Jpan": japanese,
+        "Kore": korean,
+    }
     table: StyleTable = {}
     for script, column in columns.items():
         for style in STYLES:
@@ -209,6 +222,8 @@ def script_of(text: str, language: Optional[str] = None) -> str:
             return "Hans"
         if primary == "ja":
             return "Jpan"
+        if primary == "ko":
+            return "Kore"
         if primary in _CYRILLIC:
             return "Cyrl"
         if primary == "el":
@@ -216,6 +231,8 @@ def script_of(text: str, language: Optional[str] = None) -> str:
     han = False
     for character in text:
         code = ord(character)
+        if 0xAC00 <= code <= 0xD7A3 or 0x1100 <= code <= 0x11FF or 0x3130 <= code <= 0x318F:
+            return "Kore"
         if 0x3040 <= code <= 0x30FF:
             return "Jpan"
         if 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF:

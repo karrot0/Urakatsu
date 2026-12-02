@@ -136,7 +136,7 @@ class LetteringConfig(BaseModel):
     """
 
     mode: Literal["off", "match"] = "match"
-    model: str = "yuzumarker-font-detection"
+    model: str = "urakatsu-styler"
 
 
 class StorageConfig(BaseModel):

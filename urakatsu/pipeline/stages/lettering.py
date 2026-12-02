@@ -79,27 +79,45 @@ def _targets(input: StageInput) -> list[_Target]:
     return targets
 
 
-def crops(image: Image.Image, box: tuple[float, float, float, float]) -> list[Image.Image]:
-    """``layers::crops``: a lettering's box with each of the ``MARGINS`` more on each side."""
+def crop_boxes(
+    width: int,
+    height: int,
+    box: tuple[float, float, float, float],
+    margins: tuple[float, ...] = MARGINS,
+) -> list[tuple[int, int, int, int]]:
+    """``layers::crops`` bounds: ``box`` with each of ``margins`` more on each side, clamped to the page."""
     x0, y0, x1, y1 = box
     result = []
-    for margin in MARGINS:
+    for margin in margins:
         across, down = (x1 - x0) * margin, (y1 - y0) * margin
         left, top = max(int(x0 - across), 0), max(int(y0 - down), 0)
-        right, bottom = min(int(math.ceil(x1 + across)), image.width), min(int(math.ceil(y1 + down)), image.height)
+        right, bottom = min(int(math.ceil(x1 + across)), width), min(int(math.ceil(y1 + down)), height)
         if right > left and bottom > top:
-            result.append(image.crop((left, top, right, bottom)))
+            result.append((left, top, right, bottom))
     return result
 
 
+def crops(image: Image.Image, box: tuple[float, float, float, float]) -> list[Image.Image]:
+    """``layers::crops``: a lettering's box with each of the ``MARGINS`` more on each side."""
+    return [image.crop(bounds) for bounds in crop_boxes(image.width, image.height, box)]
+
+
 def mean_reading(readings: list[FontReading]) -> FontReading:
-    """A lettering's readings, one a crop, averaged."""
+    """A lettering's readings, one a crop, averaged (single-crop providers keep their rich fields)."""
+    if len(readings) == 1:
+        return readings[0]
     kernels: dict[str, float] = {}
     for item in readings:
         for style, probability in item.kernels.items():
             kernels[style] = kernels.get(style, 0.0) + probability / len(readings)
     weights = [item.weight for item in readings if item.weight is not None]
-    return FontReading(kernels=kernels, weight=sum(weights) / len(weights) if weights else None)
+    base = readings[0] if readings else FontReading()
+    return base.model_copy(
+        update={
+            "kernels": kernels,
+            "weight": sum(weights) / len(weights) if weights else None,
+        }
+    )
 
 
 def block_kind(scene: Snapshot, region: str, content: str) -> str:
@@ -169,19 +187,51 @@ class LetteringStage(StageProcessor):
         image = image.convert("RGB")
 
         targets = _targets(input)
-        batches = [crops(image, target.box) for target in targets]
-        flat = [crop for batch in batches for crop in batch]
-        read = await provider.read_fonts(flat) if flat else []
+        pixels = np.asarray(image, dtype=np.uint8)
+        glyphs = page_glyph_masks(input.scene, input.page, input.images) if targets else []
+        glyph_by_region = dict(glyphs)
+        want_masks = getattr(provider, "uses_glyph_masks", False)
+        single_margin = getattr(provider, "single_crop_margin", None)
+        margins = (float(single_margin),) if single_margin is not None else MARGINS
+
+        batches: list[list[Image.Image]] = []
+        batch_bounds: list[list[tuple[int, int, int, int]]] = []
+        flat: list[Image.Image] = []
+        flat_masks: list[Optional[Image.Image]] = []
+        for target in targets:
+            batch: list[Image.Image] = []
+            t_bounds = crop_boxes(image.width, image.height, target.box, margins=margins)
+            own_mask = glyph_by_region.get(target.region)
+            for bounds in t_bounds:
+                left, top, right, bottom = bounds
+                sub = pixels[top:bottom, left:right]
+                if glyphs:
+                    sub = blank_other_glyphs(sub, (left, top), target.region, glyphs)
+                crop_img = Image.fromarray(sub, mode="RGB")
+                batch.append(crop_img)
+                flat.append(crop_img)
+                if want_masks:
+                    sliced = crop_glyph_mask(own_mask, bounds)
+                    flat_masks.append(Image.fromarray(sliced, mode="L") if sliced is not None else None)
+            batches.append(batch)
+            batch_bounds.append(t_bounds)
+
+        if not flat:
+            read = []
+        elif want_masks:
+            read = await provider.read_fonts_with_masks(flat, flat_masks)
+        else:
+            read = await provider.read_fonts(flat)
         if len(read) != len(flat):
             raise ValueError(f"{provider.id} read {len(read)} fonts for {len(flat)} crops")
-        pixels = np.asarray(image, dtype=np.uint8)
 
         gen = generation(PRODUCER, provider.id)
         edit = input.scene.edit_as(gen)
         edit.observe_assets(input.page)
         readings = project_readings(input.scene)
+        rich_by_region: dict[str, tuple[FontReading, float, list[c.TextStyle]]] = {}
         start = 0
-        for target, batch in zip(targets, batches):
+        for target, batch, t_bounds in zip(targets, batches, batch_bounds):
             edit.observe(target.region, c.Region)
             edit.observe(target.region, c.Geometry)
             edit.observe(target.content, c.SourceText)
@@ -189,18 +239,76 @@ class LetteringStage(StageProcessor):
             start += len(batch)
             kernels = {style: round(font.kernels[style], 3) for style in STYLES if font.kernels.get(style, 0.0) >= MIN_KEPT}
             x0, y0, x1, y1 = target.box
-            window = pixels[max(int(y0), 0) : max(int(math.ceil(y1)), 0), max(int(x0), 0) : max(int(math.ceil(x1)), 0)]
-            stroke = lettering.measure_stroke(window, _vertical(input.scene, target)) if window.size else None
+            wx0, wy0 = max(int(x0), 0), max(int(y0), 0)
+            wx1, wy1 = min(max(int(math.ceil(x1)), 0), image.width), min(max(int(math.ceil(y1)), 0), image.height)
+            window = pixels[wy0:wy1, wx0:wx1]
+            window_mask = crop_glyph_mask(glyph_by_region.get(target.region), (wx0, wy0, wx1, wy1))
+            vertical = _vertical(input.scene, target)
+            stroke = lettering.measure_stroke(window, vertical, glyph_mask=window_mask) if window.size else None
+            em_px = lettering.glyph_em_size(window, vertical, glyph_mask=window_mask) if window.size else 16.0
             weight = round(font.weight, 1) if font.weight is not None else None
             edit.set(target.region, c.LetteringAnalysis(origin=c.generated(gen), kernels=kernels, weight=weight, stroke=stroke))
+            source_str = _source_text(input.scene, target.content)
             readings[target.region] = lettering.reading(
-                kernels, _source_text(input.scene, target.content), block_kind(input.scene, target.region, target.content), stroke, weight
+                kernels, source_str, block_kind(input.scene, target.region, target.content), stroke, weight
             )
+
+            spans: list[c.TextStyle] = []
+            if (font.is_multicolor or want_masks) and source_str.strip() and window.size:
+                # Map unmixed OKLab map from crop bounds onto the tight box window if present.
+                unmix_win = None
+                if font.is_multicolor and font.unmixed_oklab is not None and t_bounds:
+                    cx0, cy0, cx1, cy1 = t_bounds[0]
+                    umap = np.asarray(font.unmixed_oklab, dtype=np.float32)
+                    if umap.shape[:2] == (cy1 - cy0, cx1 - cx0):
+                        sx0, sy0 = max(wx0 - cx0, 0), max(wy0 - cy0, 0)
+                        sx1, sy1 = sx0 + (wx1 - wx0), sy0 + (wy1 - wy0)
+                        if sx1 <= umap.shape[1] and sy1 <= umap.shape[0]:
+                            unmix_win = umap[sy0:sy1, sx0:sx1]
+                eff_mask = window_mask if window_mask is not None and np.any(window_mask) else np.full(window.shape[:2], 255, dtype=np.uint8)
+                dom_rgba, spans = extract_source_spans(window, eff_mask, source_str, vertical=vertical, unmixed_oklab=unmix_win)
+                if spans and dom_rgba is not None and font.fill_gradient is None and font.color is not None:
+                    # Preserve predicted fill alpha with the dominant cluster's RGB when rich spans split.
+                    font = font.model_copy(update={"color": (dom_rgba[0], dom_rgba[1], dom_rgba[2], font.color[3])})
+            rich_by_region[target.region] = (font, em_px, spans)
 
         placement = lettering.Placement(readings)
         for target in targets:
             if target.layer is None:
                 continue
             style, weight = placement.of(target.region)
-            edit.set(target.layer, c.LetteringStyle(origin=c.generated(gen), style=style, font_weight=weight))
+            font, em_px, spans = rich_by_region[target.region]
+            shadow = None
+            if font.drop_shadow_em is not None:
+                dx_em, dy_em, blur_em, sh_col = font.drop_shadow_em
+                shadow = c.DropShadow(
+                    dx=round(dx_em * em_px, 2),
+                    dy=round(dy_em * em_px, 2),
+                    blur=round(blur_em * em_px, 2),
+                    color=sh_col,
+                )
+            glow = None
+            if font.outer_glow_em is not None:
+                rad_em, gl_col = font.outer_glow_em
+                glow = c.OuterGlow(radius=round(rad_em * em_px, 2), color=gl_col)
+            edit.set(
+                target.layer,
+                c.LetteringStyle(
+                    origin=c.generated(gen),
+                    style=style,
+                    font_weight=weight,
+                    color=font.color,
+                    fill_gradient=font.fill_gradient,
+                    stroke_color=font.stroke_color,
+                    stroke_width=round(font.stroke_width_em * em_px, 2) if font.stroke_width_em is not None else None,
+                    stroke_gradient=font.stroke_gradient,
+                    outer_stroke_color=font.outer_stroke_color,
+                    outer_stroke_width=round(font.outer_stroke_width_em * em_px, 2) if font.outer_stroke_width_em is not None else None,
+                    outer_stroke_gradient=font.outer_stroke_gradient,
+                    drop_shadow=shadow,
+                    outer_glow=glow,
+                    source_em_px=round(em_px, 2),
+                    source_styles=spans,
+                ),
+            )
         return finish(edit)

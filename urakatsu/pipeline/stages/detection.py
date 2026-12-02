@@ -287,6 +287,7 @@ def write_page(
     sort_by_layout(detections)
 
     rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    fit_page_glyphs(detections, rgb, labels=blocks)
     if input.sound_effects != "off":
         # Not in Koharu: sound effects become text blocks (pipeline/stages/sound_effects.py).
         groups = group_sound_effects(detections)
@@ -340,7 +341,7 @@ def write_regions(
             managed_text_group = text_group
     for index, (detection, typography) in enumerate(zip(detections, inferred)):
         try:
-            output = write_region(edit, page, detection, typography, gen)
+            output = write_region(edit, page, detection, typography, gen, (image.shape[1], image.shape[0]))
         except Exception as error:
             raise ProcessingError(f"failed to write {detection.label} detection {index}: {error}") from error
         if output[0] == "bubble":
@@ -368,8 +369,9 @@ def write_region(
     detection: LayoutDetection,
     typography: Optional["_Inferred"],
     gen: c.Generation,
+    page_size: Optional[tuple[int, int]] = None,
 ):
-    """``write_region``: geometry, region metadata, detection analysis; text adds content, layer and paint."""
+    """``write_region``: geometry, region metadata, detection analysis; text adds content, layer, paint and glyph mask."""
     entity = edit.add_entity(page, At.END)
     kind = region_kind(detection.label)
     if detection.label == "bubble":
@@ -395,6 +397,9 @@ def write_region(
         if detection.label == "bubble":
             return "bubble", _Bubble(entity=entity, mask=detection.mask, area=detection.area)
         return "other", None
+
+    if page_size is not None:
+        write_glyph_mask(edit, entity, detection.mask, page_size)
 
     content = edit.add_text_content(page, At.END)
     layer = edit.add_text_layer(

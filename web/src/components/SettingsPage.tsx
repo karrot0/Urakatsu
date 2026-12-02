@@ -1301,6 +1301,7 @@ function LetteringStyles({ draft, update }: { draft: Config; update: (patch: Par
 }
 
 function Typesetting({ draft, update }: { draft: Config; update: (patch: Partial<Config>) => void }) {
+  const ws = useWorkspace();
   const [adding, setAdding] = useState("");
   const families = draft.fontFamilies;
   useFontFaces(families);
@@ -1312,6 +1313,9 @@ function Typesetting({ draft, update }: { draft: Config; update: (patch: Partial
     set(next);
   };
   const matching = (draft.lettering || "match") !== "off";
+  const letteringProviders = (ws.capabilities?.providers ?? []).filter((p) => p.stage === "lettering");
+  const letteringModel = draft.letteringModel || "urakatsu-styler";
+  const currentLettering = letteringProviders.find((p) => p.id === letteringModel);
   return (
     <PreferencePage title="Typesetting" description="Fonts used for translated text when a block does not choose one.">
       <PreferenceSection title="Lettering">
@@ -1321,6 +1325,22 @@ function Typesetting({ draft, update }: { draft: Config; update: (patch: Partial
         >
           <Switch label="Match the original's lettering" checked={matching} onChange={(on) => update({ lettering: on ? "match" : "off" })} />
         </PreferenceRow>
+        {matching && letteringProviders.length > 0 && (
+          <PreferenceRow
+            title="Model"
+            description={currentLettering?.description || "Reads typeface styles and optional layer effects from each text block."}
+          >
+            <div className={CONTROL_PAIR}>
+              <Select
+                label="Lettering model"
+                value={letteringModel}
+                options={providerOptions(letteringProviders)}
+                onChange={(letteringModel) => update({ letteringModel })}
+              />
+              <RuntimeSelect provider={currentLettering} draft={draft} update={update} />
+            </div>
+          </PreferenceRow>
+        )}
       </PreferenceSection>
       <LetteringStyles draft={draft} update={update} />
       <PreferenceSection title="Default fonts" description="For text without a lettering style, and for characters a style's font lacks. Tried in order; the first font with the needed characters is used.">

@@ -346,10 +346,16 @@ class ProjectStore:
             old = (round(page.width), round(page.height))
             edit.set_asset(page_id, "source", AssetInput(data=data, media_type=media_type, metadata=AssetMetadata(width=width, height=height)))
             if (width, height) != old:
+                from urakatsu.pipeline.glyphs import GLYPH_MASK, resample_glyph_asset
+
                 edit.scale_page(page_id, float(width), float(height))
                 for entity in snapshot.subtree(page_id):
                     for role, asset in snapshot.state.entity(entity).assets.items():
-                        if (entity, role) != (page_id, "source") and (asset.metadata.width, asset.metadata.height) == old:
+                        if (entity, role) == (page_id, "source"):
+                            continue
+                        if role == GLYPH_MASK:
+                            edit.resample_asset(entity, role, resample_glyph_asset(snapshot.blobs.read(asset.blob), asset.metadata, old, (width, height)))
+                        elif (asset.metadata.width, asset.metadata.height) == old:
                             edit.resample_asset(entity, role, _resampled(snapshot.blobs.read(asset.blob), asset.metadata, (width, height)))
         session.commit(edit.finish())
         self.touch(project_id)

@@ -46,7 +46,16 @@ from .frame import (
     affine_rotate,
 )
 from .script import is_chinese_or_japanese_text, shaping_direction_for_text
-from .text_renderer import MINIMUM_FONT_SIZE, GradientSpec, StrokeOptions, TextNodeDescriptor, TextRenderer, TextStyleRun
+from .text_renderer import (
+    MINIMUM_FONT_SIZE,
+    DropShadowSpec,
+    GradientSpec,
+    OuterGlowSpec,
+    StrokeOptions,
+    TextNodeDescriptor,
+    TextRenderer,
+    TextStyleRun,
+)
 from .types import FontStyle, TextAlign, WritingMode
 
 MAX_SURFACE_DIMENSION = 32_768
@@ -510,6 +519,38 @@ class _Traversal:
             styled = fallback_families(self.styles, script)
             font_families = styled + [family for family in font_families if family not in styled]
         is_bubble = balloon is not None
+        user_typo = typography is not None and isinstance(typography.origin, c.UserOrigin)
+
+        def _pick(typo_val, let_val):
+            if user_typo:
+                return typo_val if typo_val is not None else let_val
+            return let_val if let_val is not None else typo_val
+
+        fg_color = _pick(
+            typography.color if typography is not None else None,
+            lettering.color if lettering is not None else None,
+        )
+        fill_grad = _pick(
+            typography.fill_gradient if typography is not None else None,
+            lettering.fill_gradient if lettering is not None else None,
+        )
+        stroke_grad = _pick(
+            typography.stroke_gradient if typography is not None else None,
+            lettering.stroke_gradient if lettering is not None else None,
+        )
+        outer_stroke_grad = _pick(
+            typography.outer_stroke_gradient if typography is not None else None,
+            lettering.outer_stroke_gradient if lettering is not None else None,
+        )
+        shadow = _pick(
+            typography.drop_shadow if typography is not None else None,
+            lettering.drop_shadow if lettering is not None else None,
+        )
+        glow = _pick(
+            typography.outer_glow if typography is not None else None,
+            lettering.outer_glow if lettering is not None else None,
+        )
+
         descriptor = TextNodeDescriptor(
             entity=entity,
             text=text,
@@ -526,8 +567,8 @@ class _Traversal:
             auto_fit=typography.auto_fit if typography is not None else True,
             alignment=alignment,
             writing_mode=writing_mode,
-            foreground_color=tuple(typography.color) if typography is not None and typography.color else (0, 0, 0, 255),
-            stroke=_resolve_stroke(typography),
+            foreground_color=tuple(fg_color) if fg_color else (0, 0, 0, 255),
+            stroke=_resolve_stroke_pair(typography, lettering, user_typo, outer=False),
             line_height=1.2,
             letter_spacing=0.0,
             word_spacing=0.0,
@@ -548,8 +589,13 @@ class _Traversal:
                 )
                 for style in c.normalize_text_styles(translation.styles, len(text))
             ],
-            fill_gradient=_gradient_spec(typography.fill_gradient if typography is not None else None),
-            stroke_gradient=_gradient_spec(typography.stroke_gradient if typography is not None else None),
+            fill_gradient=_gradient_spec(fill_grad),
+            stroke_gradient=_gradient_spec(stroke_grad),
+            outer_stroke=_resolve_stroke_pair(typography, lettering, user_typo, outer=True),
+            outer_stroke_gradient=_gradient_spec(outer_stroke_grad),
+            drop_shadow=_drop_shadow_spec(shadow),
+            outer_glow=_outer_glow_spec(glow),
+            fx_scale_reference_em=(lettering.source_em_px if (lettering is not None and not user_typo) else None),
         )
         return LayerDraft(
             entity=entity,
@@ -753,6 +799,33 @@ def _resolve_stroke(typography) -> Optional[StrokeOptions]:
         return None
     color = tuple(typography.stroke_color) if typography.stroke_color is not None else (255, 255, 255, 255)
     return StrokeOptions(color=color, width_px=float(typography.stroke_width))
+
+
+def _resolve_stroke_pair(typography, lettering, user_typo: bool, *, outer: bool) -> Optional[StrokeOptions]:
+    w_attr = "outer_stroke_width" if outer else "stroke_width"
+    c_attr = "outer_stroke_color" if outer else "stroke_color"
+    tw = getattr(typography, w_attr, None) if typography is not None else None
+    tc = getattr(typography, c_attr, None) if typography is not None else None
+    lw = getattr(lettering, w_attr, None) if lettering is not None else None
+    lc = getattr(lettering, c_attr, None) if lettering is not None else None
+    width = (tw if tw is not None else lw) if user_typo else (lw if lw is not None else tw)
+    if width is None or not width > 0.0:
+        return None
+    color = (tc if tc is not None else lc) if user_typo else (lc if lc is not None else tc)
+    default_color = (0, 0, 0, 255) if outer else (255, 255, 255, 255)
+    return StrokeOptions(color=tuple(color) if color is not None else default_color, width_px=float(width))
+
+
+def _drop_shadow_spec(shadow: Optional[c.DropShadow]) -> Optional[DropShadowSpec]:
+    if shadow is None or shadow.color[3] <= 0:
+        return None
+    return DropShadowSpec(dx=float(shadow.dx), dy=float(shadow.dy), blur_px=float(shadow.blur), color=tuple(shadow.color))
+
+
+def _outer_glow_spec(glow: Optional[c.OuterGlow]) -> Optional[OuterGlowSpec]:
+    if glow is None or glow.radius <= 0.0 or glow.color[3] <= 0:
+        return None
+    return OuterGlowSpec(radius_px=float(glow.radius), color=tuple(glow.color))
 
 
 def _font_style(style: Optional[c.FontStyle]) -> Optional[FontStyle]:

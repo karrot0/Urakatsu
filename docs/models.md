@@ -11,7 +11,7 @@ else comes from the Models page, a Hugging Face catalog rated for your machine.
 | OCR | PaddleOCR-VL 1.6 |
 | Translation | a local GGUF model run by llama.cpp |
 | Inpainting | LaMa |
-| Lettering | YuzuMarker Font Detection (`yuzumarker-font-detection`, needs PyTorch) |
+| Lettering | Urakatsu Styler (`urakatsu-styler`, needs PyTorch) |
 
 Weights go to the models folder: `URAKATSU_HOME/models` by default, or the folder chosen in
 Settings, then Pipeline, then Storage (also offered by the Windows setup).

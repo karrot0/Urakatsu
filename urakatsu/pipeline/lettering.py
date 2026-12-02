@@ -234,24 +234,32 @@ MIN_INK_PIXELS = 24
 MIN_GLYPH_SIZE = 6.0
 
 
-def measure_stroke(rgb: np.ndarray, vertical: bool) -> Optional[float]:
+def measure_stroke(rgb: np.ndarray, vertical: bool, glyph_mask: Optional[np.ndarray] = None) -> Optional[float]:
     """A lettering's glyph stroke over its glyph size, which compares its weight with another's at
     any size, from the pixels of its box; None when it holds too little ink to tell.
 
-    The ink is the smaller side of an Otsu threshold. The stroke is the ink's area over half the
-    length of its outline, as Leptonica's ``pixFindStrokeWidth`` (which Koharu measures with)
-    takes it: a stroke's two sides make up its outline, so their mean length is the stroke's own.
-    It is not rounded to pixels, where the depth of a stroke's centre line is, and small text is
-    two to four pixels thick. The size is the median breadth of the columns (of the lines, for
-    horizontal text) the ink stands in.
+    The ink is the smaller side of an Otsu threshold, restricted to ``glyph_mask`` when given so
+    neighbouring blocks, speech-balloon borders, and background line art inside the box do not count.
+    The stroke is the ink's area over half the length of its outline, as Leptonica's
+    ``pixFindStrokeWidth`` (which Koharu measures with) takes it: a stroke's two sides make up its
+    outline, so their mean length is the stroke's own. It is not rounded to pixels, where the depth
+    of a stroke's centre line is, and small text is two to four pixels thick. The size is the median
+    breadth of the columns (of the lines, for horizontal text) the ink stands in.
     """
     if rgb.ndim != 3 or rgb.shape[0] < 2 or rgb.shape[1] < 2:
         return None
     gray = cv2.cvtColor(np.ascontiguousarray(rgb[..., :3]), cv2.COLOR_RGB2GRAY)
+    allowed: Optional[np.ndarray] = None
+    if glyph_mask is not None and glyph_mask.shape == gray.shape[:2] and np.any(glyph_mask != 0):
+        allowed = glyph_mask != 0
     _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     ink = binary == 0
     if ink.mean() > 0.5:
         ink = ~ink
+    if allowed is not None:
+        masked_ink = ink & allowed
+        if int(masked_ink.sum()) >= MIN_INK_PIXELS:
+            ink = masked_ink
     area = int(ink.sum())
     if area < MIN_INK_PIXELS:
         return None
@@ -263,6 +271,25 @@ def measure_stroke(rgb: np.ndarray, vertical: bool) -> Optional[float]:
     if size is None or size < MIN_GLYPH_SIZE or outline == 0:
         return None
     return round(area / (outline / 2.0) / size, 3)
+
+
+def glyph_em_size(rgb: np.ndarray, vertical: bool, glyph_mask: Optional[np.ndarray] = None) -> float:
+    """Estimated glyph em size in pixels from ``glyph_mask`` or ``rgb``'s Otsu ink, falling back to
+    the narrower side of ``rgb``."""
+    fallback = float(max(min(rgb.shape[0], rgb.shape[1]), 1)) if rgb.ndim >= 2 and rgb.size else 16.0
+    if rgb.ndim != 3 or rgb.shape[0] < 2 or rgb.shape[1] < 2:
+        return fallback
+    if glyph_mask is not None and glyph_mask.shape == rgb.shape[:2] and np.any(glyph_mask != 0):
+        found = _glyph_size(glyph_mask != 0, vertical)
+        if found is not None and found >= MIN_GLYPH_SIZE:
+            return found
+    gray = cv2.cvtColor(np.ascontiguousarray(rgb[..., :3]), cv2.COLOR_RGB2GRAY)
+    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    ink = binary == 0
+    if ink.mean() > 0.5:
+        ink = ~ink
+    found = _glyph_size(ink, vertical)
+    return found if found is not None and found >= MIN_GLYPH_SIZE else fallback
 
 
 def _glyph_size(ink: np.ndarray, vertical: bool) -> Optional[float]:

@@ -83,6 +83,20 @@ class StrokeOptions:
 
 
 @dataclass(frozen=True)
+class DropShadowSpec:
+    dx: float
+    dy: float
+    blur_px: float
+    color: Rgba
+
+
+@dataclass(frozen=True)
+class OuterGlowSpec:
+    radius_px: float
+    color: Rgba
+
+
+@dataclass(frozen=True)
 class TextStyleRun:
     """Rich text formatting over ``[start, end)`` of the text (code points)."""
 
@@ -127,6 +141,11 @@ class TextNodeDescriptor:
     styles: list[TextStyleRun] = field(default_factory=list)
     fill_gradient: Optional[GradientSpec] = None
     stroke_gradient: Optional[GradientSpec] = None
+    outer_stroke: Optional[StrokeOptions] = None
+    outer_stroke_gradient: Optional[GradientSpec] = None
+    drop_shadow: Optional[DropShadowSpec] = None
+    outer_glow: Optional[OuterGlowSpec] = None
+    fx_scale_reference_em: Optional[float] = None
 
 
 @dataclass
@@ -155,8 +174,19 @@ class DecorationRun:
 
 
 @dataclass
+class TextPass:
+    """One composited rendering pass of a ``TextScene`` (shadow, glow, outer border, border, or fill)."""
+
+    runs: list[GlyphRun | DecorationRun] = field(default_factory=list)
+    offset: tuple[float, float] = (0.0, 0.0)
+    blur_px: float = 0.0
+    opacity: float = 1.0
+
+
+@dataclass
 class TextScene:
     runs: list[GlyphRun | DecorationRun] = field(default_factory=list)
+    passes: list[TextPass] = field(default_factory=list)
 
 
 @dataclass
@@ -186,6 +216,10 @@ class TextRenderOptions:
     stroke: Optional[StrokeOptions] = None
     fill_gradient: Optional[GradientSpec] = None
     stroke_gradient: Optional[GradientSpec] = None
+    outer_stroke: Optional[StrokeOptions] = None
+    outer_stroke_gradient: Optional[GradientSpec] = None
+    drop_shadow: Optional[DropShadowSpec] = None
+    outer_glow: Optional[OuterGlowSpec] = None
 
 
 @dataclass
@@ -214,35 +248,87 @@ class TextRenderer:
         transform: Affine,
         styles: Optional[list[Optional[TextStyleRun]]] = None,
     ) -> None:
-        """Border first as an outward-only dilation of the outline, then the fill on top.
+        """Shadow, glow, outer border, inner border, then fill on top.
 
-        Unlike a centred stroke, a dilation never grows inward, so it cannot punch a hole through
-        small features once the border width exceeds their radius.
+        Borders are outward-only dilations of the outline so they never grow inward and punch holes
+        through small counters. Each effect records its own ``TextPass`` so translucent or blurred
+        passes composite as one silhouette without double-darkening where glyphs overlap.
         """
         pad = options.padding
         fill_gradient = place_gradient(options.fill_gradient, pad, pad, layout.width, layout.height) if options.fill_gradient else None
         stroke_gradient = place_gradient(options.stroke_gradient, pad, pad, layout.width, layout.height) if options.stroke_gradient else None
-        if options.stroke is not None and options.stroke.width_px > 0.0 and (options.stroke.color[3] > 0 or stroke_gradient is not None):
-            _draw_layout(
-                scene,
-                layout,
-                writing_mode,
-                options,
-                transform,
-                _GlyphPaint(color=options.stroke.color, dilation_px=options.stroke.width_px, gradient=stroke_gradient),
-                styles,
-            )
-        run_gradients = _run_gradients(layout, styles, options) if styles else {}
-        _draw_layout(
-            scene,
-            layout,
-            writing_mode,
-            options,
-            transform,
-            _GlyphPaint(color=options.color, dilation_px=0.0, gradient=fill_gradient),
-            styles,
-            run_gradients,
+        outer_stroke_gradient = (
+            place_gradient(options.outer_stroke_gradient, pad, pad, layout.width, layout.height)
+            if options.outer_stroke_gradient
+            else None
         )
+
+        inner_w = options.stroke.width_px if options.stroke is not None and options.stroke.width_px > 0.0 else 0.0
+        outer_w = options.outer_stroke.width_px if options.outer_stroke is not None and options.outer_stroke.width_px > 0.0 else 0.0
+        silhouette_w = inner_w + outer_w
+
+        def _record_pass(paint: _GlyphPaint, pass_styles=styles, pass_gradients=None, offset=(0.0, 0.0), blur_px=0.0, opacity=1.0) -> None:
+            sub = TextScene()
+            _draw_layout(sub, layout, writing_mode, options, transform, paint, pass_styles, pass_gradients)
+            if sub.runs:
+                scene.passes.append(TextPass(runs=list(sub.runs), offset=offset, blur_px=blur_px, opacity=opacity))
+                scene.runs.extend(sub.runs)
+
+        if options.drop_shadow is not None and options.drop_shadow.color[3] > 0:
+            sh = options.drop_shadow
+            r, g, b, a = sh.color
+            _record_pass(
+                _GlyphPaint(color=(r, g, b, 255), dilation_px=silhouette_w),
+                pass_styles=None,
+                offset=(sh.dx, sh.dy),
+                blur_px=max(sh.blur_px, 0.0),
+                opacity=a / 255.0,
+            )
+
+        if options.outer_glow is not None and options.outer_glow.radius_px > 0.0 and options.outer_glow.color[3] > 0:
+            gl = options.outer_glow
+            r, g, b, a = gl.color
+            _record_pass(
+                _GlyphPaint(color=(r, g, b, 255), dilation_px=silhouette_w + gl.radius_px * 0.35),
+                pass_styles=None,
+                blur_px=gl.radius_px,
+                opacity=a / 255.0,
+            )
+
+        if outer_w > 0.0 and options.outer_stroke is not None and (options.outer_stroke.color[3] > 0 or outer_stroke_gradient is not None):
+            r, g, b, a = options.outer_stroke.color
+            opacity = 1.0 if outer_stroke_gradient is not None else a / 255.0
+            _record_pass(
+                _GlyphPaint(color=(r, g, b, 255), dilation_px=silhouette_w, gradient=outer_stroke_gradient),
+                opacity=opacity,
+            )
+
+        if inner_w > 0.0 and options.stroke is not None and (options.stroke.color[3] > 0 or stroke_gradient is not None):
+            r, g, b, a = options.stroke.color
+            opacity = 1.0 if stroke_gradient is not None else a / 255.0
+            _record_pass(
+                _GlyphPaint(color=(r, g, b, 255), dilation_px=inner_w, gradient=stroke_gradient),
+                opacity=opacity,
+            )
+
+        run_gradients = _run_gradients(layout, styles, options) if styles else {}
+        has_span_colors = bool(styles and any(s is not None and (s.color is not None or s.gradient is not None) for s in styles))
+        if fill_gradient is None and not has_span_colors and options.color[3] < 255:
+            r, g, b, a = options.color
+            if a > 0:
+                _record_pass(
+                    _GlyphPaint(color=(r, g, b, 255), dilation_px=0.0),
+                     pass_styles=styles,
+                    pass_gradients=run_gradients,
+                    opacity=a / 255.0,
+                )
+        elif options.color[3] > 0 or fill_gradient is not None or has_span_colors:
+            _record_pass(
+                _GlyphPaint(color=options.color, dilation_px=0.0, gradient=fill_gradient),
+                pass_styles=styles,
+                pass_gradients=run_gradients,
+                opacity=1.0,
+            )
 
     def render_descriptor(self, descriptor: TextNodeDescriptor, fonts: Fonts) -> RenderedTextNode:
         is_bubble_text = descriptor.balloon_contour is not None
@@ -327,7 +413,44 @@ class TextRenderer:
         y += run.placement_offset_y
         transform = translate(x, y)
         color = descriptor.foreground_color
-        options = TextRenderOptions(color=color, stroke=descriptor.stroke, fill_gradient=descriptor.fill_gradient, stroke_gradient=descriptor.stroke_gradient)
+
+        fs = max(float(run.font_size), 1.0)
+        ref_em = descriptor.fx_scale_reference_em
+        fx_scale = (fs / ref_em) if (ref_em is not None and ref_em > 0.0) else None
+
+        stroke_opt = descriptor.stroke
+        outer_stroke_opt = descriptor.outer_stroke
+        shadow_spec = descriptor.drop_shadow
+        glow_spec = descriptor.outer_glow
+        if fx_scale is not None:
+            if stroke_opt is not None:
+                stroke_opt = StrokeOptions(color=stroke_opt.color, width_px=min(stroke_opt.width_px * fx_scale, fs * 0.24))
+            if outer_stroke_opt is not None:
+                outer_stroke_opt = StrokeOptions(color=outer_stroke_opt.color, width_px=min(outer_stroke_opt.width_px * fx_scale, fs * 0.22))
+            if shadow_spec is not None:
+                max_off = fs * 0.30
+                shadow_spec = DropShadowSpec(
+                    dx=max(-max_off, min(max_off, shadow_spec.dx * fx_scale)),
+                    dy=max(-max_off, min(max_off, shadow_spec.dy * fx_scale)),
+                    blur_px=min(shadow_spec.blur_px * fx_scale, fs * 0.35),
+                    color=shadow_spec.color,
+                )
+            if glow_spec is not None:
+                glow_spec = OuterGlowSpec(
+                    radius_px=min(glow_spec.radius_px * fx_scale, fs * 0.45),
+                    color=glow_spec.color,
+                )
+
+        options = TextRenderOptions(
+            color=color,
+            stroke=stroke_opt,
+            fill_gradient=descriptor.fill_gradient,
+            stroke_gradient=descriptor.stroke_gradient,
+            outer_stroke=outer_stroke_opt,
+            outer_stroke_gradient=descriptor.outer_stroke_gradient,
+            drop_shadow=shadow_spec,
+            outer_glow=glow_spec,
+        )
         scene = TextScene()
         self.render(scene, run, descriptor.writing_mode, options, transform, per_char)
 
@@ -354,7 +477,9 @@ class TextRenderer:
             )
 
         rendered_bounds = RenderBounds(x=x, y=y, width=run.width, height=run.height)
-        stroke_padding = max(descriptor.stroke.width_px, 0.0) if descriptor.stroke is not None else 0.0
+        inner_pad = max(descriptor.stroke.width_px, 0.0) if descriptor.stroke is not None else 0.0
+        outer_pad = max(descriptor.outer_stroke.width_px, 0.0) if descriptor.outer_stroke is not None else 0.0
+        stroke_padding = inner_pad + outer_pad
         left, top = rendered_bounds.x, rendered_bounds.y
         right, bottom = left + rendered_bounds.width, top + rendered_bounds.height
         # An underline can sit below the glyphs' ink, so it widens the drawn area.
@@ -363,11 +488,25 @@ class TextRenderer:
                 x0, y0, x1, y1 = item.rect
                 left, top = min(left, x + x0), min(top, y + y0)
                 right, bottom = max(right, x + x1), max(bottom, y + y1)
+        pad_left = pad_top = pad_right = pad_bottom = stroke_padding
+        if descriptor.outer_glow is not None and descriptor.outer_glow.radius_px > 0.0 and descriptor.outer_glow.color[3] > 0:
+            glow_reach = stroke_padding + descriptor.outer_glow.radius_px * 2.0
+            pad_left = max(pad_left, glow_reach)
+            pad_top = max(pad_top, glow_reach)
+            pad_right = max(pad_right, glow_reach)
+            pad_bottom = max(pad_bottom, glow_reach)
+        if descriptor.drop_shadow is not None and descriptor.drop_shadow.color[3] > 0:
+            sh = descriptor.drop_shadow
+            blur_reach = stroke_padding + max(sh.blur_px, 0.0) * 1.75
+            pad_left = max(pad_left, blur_reach - sh.dx)
+            pad_top = max(pad_top, blur_reach - sh.dy)
+            pad_right = max(pad_right, blur_reach + sh.dx)
+            pad_bottom = max(pad_bottom, blur_reach + sh.dy)
         local_bounds = RenderBounds(
-            x=left - stroke_padding,
-            y=top - stroke_padding,
-            width=right - left + stroke_padding * 2.0,
-            height=bottom - top + stroke_padding * 2.0,
+            x=left - pad_left,
+            y=top - pad_top,
+            width=right - left + pad_left + pad_right,
+            height=bottom - top + pad_top + pad_bottom,
         )
         layout_bounds = rendered_bounds if descriptor.point_text else RenderBounds(bounds.x, bounds.y, bounds.width, bounds.height)
         return RenderedTextNode(

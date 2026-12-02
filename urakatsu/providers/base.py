@@ -161,6 +161,17 @@ class Provider(ABC):
         A worker has none of them, so the client sends each one and the worker gets its copy."""
         return {}
 
+    def installed_model(self) -> Optional[str]:
+        """The Models page entry the settings pick, if any; a worker is sent its registry entry."""
+        return getattr(self.settings, "model", None) or None
+
+    def worker_settings(self) -> dict[str, Any]:
+        """The settings a worker loads the model with. A worker shares one loaded model among
+        requests with equal settings, so a provider leaves out what does not change the model."""
+        from urakatsu.remote.client import CONNECTION_SETTINGS
+
+        return self.settings.model_dump(mode="json", exclude=CONNECTION_SETTINGS)
+
     # -- metadata -----------------------------------------------------------------------------
 
     @classmethod
@@ -515,23 +526,58 @@ class FontReading(BaseModel):
 
     ``kernels`` is how likely each lettering style (``core/styles.py``) is to be the crop's face,
     summing to 1 at most. ``weight`` is the weight of the fonts the reader took it for, on the
-    100 to 900 scale, or None when it cannot say.
+    100 to 900 scale, or None when it cannot say. StyleNet additionally populates rich fill,
+    gradient, border, drop-shadow, outer-glow, opacity and multi-color fields (widths/offsets in ems).
     """
+
+    model_config = {"arbitrary_types_allowed": True}
 
     kernels: dict[str, float] = Field(default_factory=dict)
     weight: Optional[float] = None
+    color: Optional[tuple[int, int, int, int]] = None
+    fill_gradient: Optional[Any] = None  # scene.components.Gradient
+    stroke_color: Optional[tuple[int, int, int, int]] = None
+    stroke_width_em: Optional[float] = None
+    stroke_gradient: Optional[Any] = None  # scene.components.Gradient
+    outer_stroke_color: Optional[tuple[int, int, int, int]] = None
+    outer_stroke_width_em: Optional[float] = None
+    outer_stroke_gradient: Optional[Any] = None  # scene.components.Gradient
+    # (dx_em, dy_em, blur_em, rgba)
+    drop_shadow_em: Optional[tuple[float, float, float, tuple[int, int, int, int]]] = None
+    # (radius_em, rgba)
+    outer_glow_em: Optional[tuple[float, tuple[int, int, int, int]]] = None
+    is_multicolor: bool = False
+    unmixed_oklab: Optional[Any] = Field(default=None, exclude=True)  # HxWx3 float32
 
 
 class LetteringProvider(Provider):
     """Reads what kind of face a crop of lettering is in; the lettering stage picks its style."""
 
     stage = Stage.LETTERING
+    # True for providers whose network consumes aligned per-crop glyph masks alongside RGB crops.
+    uses_glyph_masks: ClassVar[bool] = False
+    # When set (e.g. 0.20 for StyleNet), LetteringStage extracts a single crop per block with this margin.
+    single_crop_margin: ClassVar[Optional[float]] = None
 
     async def read_fonts(self, crops: list[Image.Image]) -> list[FontReading]:
         return await asyncio.to_thread(self._read_fonts, crops)
 
+    async def read_fonts_with_masks(
+        self,
+        crops: list[Image.Image],
+        masks: list[Optional[Image.Image]],
+    ) -> list[FontReading]:
+        return await asyncio.to_thread(self._read_fonts_with_masks, crops, masks)
+
     def _read_fonts(self, crops: list[Image.Image]) -> list[FontReading]:  # pragma: no cover - interface
         raise NotImplementedError
+
+    def _read_fonts_with_masks(
+        self,
+        crops: list[Image.Image],
+        masks: list[Optional[Image.Image]],
+    ) -> list[FontReading]:
+        return self._read_fonts(crops)
 
 
 class TranslationProvider(Provider):

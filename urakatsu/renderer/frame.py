@@ -343,15 +343,37 @@ def _to_skia_color(color: tuple[int, int, int, int]) -> int:
     return skia.Color(r, g, b, a)
 
 
+def _draw_runs(canvas: skia.Canvas, runs, matrix: Affine) -> None:
+    for run in runs:
+        if hasattr(run, "rect"):
+            _draw_decoration(canvas, run, matrix)
+        else:
+            _draw_glyph_run(canvas, run, matrix)
+
+
 def _draw_layer_content(canvas: skia.Canvas, layer: Layer, matrix: Affine) -> None:
     if layer.raster is not None:
         _draw_raster(canvas, layer.raster, layer, matrix)
     elif layer.scene is not None:
-        for run in layer.scene.runs:
-            if hasattr(run, "rect"):
-                _draw_decoration(canvas, run, matrix)
-            else:
-                _draw_glyph_run(canvas, run, matrix)
+        passes = getattr(layer.scene, "passes", None)
+        if not passes:
+            _draw_runs(canvas, layer.scene.runs, matrix)
+            return
+        scale = math.hypot(matrix[0], matrix[1]) or 1.0
+        for text_pass in passes:
+            dx, dy = text_pass.offset
+            pass_matrix = affine_mul(matrix, affine_translate(dx, dy)) if (dx or dy) else matrix
+            need_layer = text_pass.blur_px > 0.0 or text_pass.opacity < 1.0
+            if need_layer:
+                layer_paint = skia.Paint()
+                layer_paint.setAlphaf(min(max(text_pass.opacity, 0.0), 1.0))
+                if text_pass.blur_px > 0.0:
+                    sigma = max(text_pass.blur_px * scale * 0.5, 0.1)
+                    layer_paint.setImageFilter(skia.ImageFilters.Blur(sigma, sigma))
+                canvas.saveLayer(None, layer_paint)
+            _draw_runs(canvas, text_pass.runs, pass_matrix)
+            if need_layer:
+                canvas.restore()
 
 
 def _gradient_shader(gradient):

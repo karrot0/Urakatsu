@@ -70,7 +70,7 @@ PREREQUISITES: dict[Stage, tuple[Stage, ...]] = {
     Stage.DETECTION: (Stage.WATERMARKS, Stage.CENSOR_DETECTION),
     Stage.OCR: (Stage.DETECTION,),
     Stage.LETTERING: (Stage.DETECTION, Stage.OCR),
-    Stage.TRANSLATION: (Stage.OCR,),
+    Stage.TRANSLATION: (Stage.OCR, Stage.LETTERING),
     Stage.INPAINTING: (Stage.DETECTION,),
     Stage.DECENSOR: (Stage.CENSOR_DETECTION, Stage.INPAINTING),
     Stage.COLORIZATION: (Stage.INPAINTING, Stage.DECENSOR),

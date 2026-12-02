@@ -17,9 +17,16 @@ from __future__ import annotations
 import asyncio
 
 from urakatsu.pipeline import knowledge
+from urakatsu.pipeline.rich_text import (
+    STYLE_TAG_INSTRUCTION,
+    merge_instructions,
+    parse_styled_translation,
+    serialize_styled_segment,
+)
 from urakatsu.providers.translation.backend import TranslationRequest
 from urakatsu.providers.translation.language import Language
 from urakatsu.scene import Authored, PageSummary, Patch, Snapshot, SourceText, Translation
+from urakatsu.scene import components as c
 from urakatsu.scene.components import is_user
 
 from .base import StageInput, StageProcessor, finish, generation
@@ -41,6 +48,7 @@ class TranslationStage(StageProcessor):
     async def process(self, input: StageInput, provider) -> Patch:
         scene = input.scene
         targets: list[tuple[str, str]] = []
+        source_styles: list[list] = []
         for layer in scene.text_layers(input.page):
             if not input.contains_entity(layer):
                 continue
@@ -50,6 +58,9 @@ class TranslationStage(StageProcessor):
                 continue
             if source.text.value.strip():
                 targets.append((content, source.text.value))
+                placed = scene.component(layer, c.LetteringStyle)
+                spans = list(source.styles) if source.styles else (list(placed.source_styles) if placed is not None else [])
+                source_styles.append(spans)
 
         config = provider.settings.translation
         target_language = Language.coerce(config.target_language)
@@ -60,10 +71,23 @@ class TranslationStage(StageProcessor):
         # A summary covers the page: re-translating part of it keeps the one it has.
         whole_page = len(targets) == len(_sources(scene, input.page))
         summarize = retrieved.summarize and whole_page and not _user_summary(scene, input.page)
+
+        segments: list[str] = []
+        palettes: list[dict] = []
+        for (_, text), styles in zip(targets, source_styles):
+            trimmed = trim_runaway(text)
+            tagged, palette = serialize_styled_segment(trimmed, styles)
+            segments.append(tagged)
+            palettes.append(palette)
+        instructions = (
+            merge_instructions(config.instructions, STYLE_TAG_INSTRUCTION)
+            if any(palettes)
+            else config.instructions
+        )
         request = TranslationRequest(
-            segments=[trim_runaway(text) for _, text in targets],
+            segments=segments,
             target_language=target_language,
-            instructions=config.instructions,
+            instructions=instructions,
             context=retrieved.context,
             glossary=retrieved.glossary,
             notes=retrieved.notes,
@@ -84,17 +108,21 @@ class TranslationStage(StageProcessor):
         for entity, _ in targets:
             edit.observe(entity, SourceText)
             edit.observe(entity, Translation)
-        for (entity, source_text), text in zip(targets, translated):
+        for (entity, source_text), text, palette in zip(targets, translated, palettes):
             existing = scene.component(entity, Translation)
             if existing is not None and is_user(existing.text.origin):
                 continue
+            styles_out = []
             if source_text.strip() == ELLIPSIS:
                 text = ELLIPSIS
+            elif palette:
+                text, styles_out = parse_styled_translation(text, palette)
             edit.set(
                 entity,
                 Translation(
                     text=Authored.generated(text, generated),
                     language=target_language.tag,
+                    styles=styles_out,
                 ),
             )
         written = knowledge.clean_summary(getattr(translated, "summary", "") or "") if summarize else ""
