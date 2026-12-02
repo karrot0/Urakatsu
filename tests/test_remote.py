@@ -879,3 +879,15 @@ def test_the_cloud_listing_is_asked_for_as_the_service_starts(monkeypatch):
     cloud.warm().join(5)
     assert len(asked) == 1 and cloud.hosted() == {"echo-ocr"} and len(asked) == 1
     cloud.reset()
+
+
+def test_sd_server_takes_jobs_once_its_models_are_ready_or_configured():
+    from urakatsu.runtimes.diffusion import _models_ready
+
+    def status(state: str) -> httpx.Client:
+        return httpx.Client(base_url="http://sd", transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"state": state})))
+
+    # master-1171 on reports "configured" for models from the command line and loads them on the first job.
+    assert _models_ready(status("ready"))
+    assert _models_ready(status("configured"))
+    assert not _models_ready(status("loading"))

@@ -42,8 +42,13 @@ def image_b64(image: Image.Image) -> str:
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
+# Model states in which sd-server takes jobs. Newer releases (master-1171 on) report
+# "configured" for models given on the command line and load them on the first job.
+READY_STATES = frozenset({"ready", "configured"})
+
+
 def _models_ready(client) -> bool:
-    return client.get("/sdcpp/v1/models/status").json().get("state") == "ready"
+    return client.get("/sdcpp/v1/models/status").json().get("state") in READY_STATES
 
 
 class SdServer:
