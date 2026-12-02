@@ -48,11 +48,12 @@ from PIL import Image
 
 from urakatsu.core.errors import ProcessingError
 from urakatsu.core.results import LayoutDetection, LayoutDetections, LayoutMask
+from urakatsu.pipeline.glyphs import fit_page_glyphs, write_glyph_mask
 from urakatsu.pipeline.scope import Bounds, geometry_extents
 from urakatsu.scene import At, AssetInput, AssetMetadata, Edit, Patch, RemovePolicy, Snapshot
 from urakatsu.scene import components as c
 
-from .base import StageInput, StageProcessor, finish, generation
+from .base import StageInput, StageProcessor, finish, generation, same_model
 from .sound_effects import LABEL as SOUND_EFFECT_LABEL, group_sound_effects, write_sound_effect_mask, write_sound_effects
 from .watermarks import page_image
 
@@ -116,8 +117,33 @@ class DetectionStage(StageProcessor):
 
     def skip(self, input: StageInput, provider=None) -> bool:
         # Processor::skip: a page that already has a text region is not re-detected, unless the run
-        # is forced (Redo, an Urakatsu addition).
-        return not input.force and self.done(input)
+        # is forced (Redo, an Urakatsu addition) or a different detection model is selected.
+        if input.force or not self.done(input):
+            return False
+        wanted = _model_for(provider)
+        if wanted is None:
+            return True
+        return self._same_model(input, wanted)
+
+    def _same_model(self, input: StageInput, wanted: str) -> bool:
+        scene = input.scene
+        for entity in scene.descendants(input.page):
+            if not input.contains_entity(entity) or _region_kind_of(scene, entity) != c.RegionKinds.TEXT:
+                continue
+            relations = scene.relations_to(entity, c.Relations.RECOGNIZED_FROM)
+            if not relations:
+                continue
+            # A block the user edited stays across re-runs (``remove_previous_regions``); ignore its
+            # original detector so a page whose only remaining blocks are user-edited still skips.
+            if all(
+                scene.user_authored(rel.source)
+                or any(scene.user_authored(layer.source) for layer in scene.relations_to(rel.source, c.Relations.PRESENTS))
+                for rel in relations
+            ):
+                continue
+            if not same_model(scene.component(entity, c.EntityOrigin), None, model=wanted):
+                return False
+        return True
 
     def done(self, input: StageInput) -> bool:
         # Urakatsu counts only regions that still have their text: once the user deletes every text
@@ -137,9 +163,15 @@ class DetectionStage(StageProcessor):
         if image is None:
             raise ProcessingError(f"page {page} has no source image")
         output: LayoutDetections = await provider.detect(image)
-        provider_id = getattr(provider, "id", MODEL_NAME)
-        model = MODEL_ID if provider_id == MODEL_NAME else provider_id
+        model = _model_for(provider) or MODEL_ID
         return build_patch(input, image, output, generation(PRODUCER, model))
+
+
+def _model_for(provider) -> Optional[str]:
+    if provider is None:
+        return None
+    provider_id = getattr(provider, "id", MODEL_NAME)
+    return MODEL_ID if provider_id == MODEL_NAME else provider_id
 
 
 # ---- scene helpers -----------------------------------------------------------------------------

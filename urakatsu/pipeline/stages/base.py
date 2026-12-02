@@ -15,6 +15,7 @@ from urakatsu.pipeline.images import ImageCache
 from urakatsu.pipeline.scope import Bounds, contains_entity
 from urakatsu.providers.base import Provider
 from urakatsu.scene import Edit, Generation, Patch, Snapshot
+from urakatsu.scene.components import GeneratedOrigin
 
 
 @dataclass
@@ -63,6 +64,21 @@ class StageProcessor:
 
 def generation(producer: str, model: str) -> Generation:
     return Generation(producer=producer, model=model)
+
+
+def same_model(item: object, provider: Optional[Provider], model: Optional[str] = None) -> bool:
+    """Whether ``item`` (an asset or component carrying ``origin``) was produced by ``provider``.
+
+    Returns True when no provider/model is given or when ``item`` has no recorded generating model,
+    so a stage only ignores its skip rule when a genuinely different model is selected.
+    """
+    if provider is None and model is None:
+        return True
+    origin = getattr(item, "origin", None)
+    if not isinstance(origin, GeneratedOrigin):
+        return True
+    wanted = model if model is not None else getattr(provider, "id", None)
+    return wanted is None or origin.generation.model == wanted
 
 
 def finish(edit: Edit) -> Patch:

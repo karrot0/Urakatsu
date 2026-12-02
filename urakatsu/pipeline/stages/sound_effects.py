@@ -45,7 +45,7 @@ from urakatsu.providers.translation.language import Language
 from urakatsu.scene import At, Edit, Patch
 from urakatsu.scene import components as c
 
-from .base import StageInput, StageProcessor, finish, generation
+from .base import StageInput, StageProcessor, finish, generation, same_model
 from .inpainting import FILL_CONTEXT, fill_region
 from .watermarks import page_image
 
@@ -144,8 +144,10 @@ def group_sound_effects(detections: list[LayoutDetection]) -> list[SoundEffectGr
 
 def write_sound_effects(edit: Edit, page: str, image: np.ndarray, groups: list[SoundEffectGroup], mode: str, gen: c.Generation) -> list[str]:
     """One text region and block per sound effect; returns the text layers written."""
+    from urakatsu.pipeline.glyphs import union_masks, write_glyph_mask
     from .detection import infer_typography, rectangle_geometry, write_text_role
 
+    page_size = (image.shape[1], image.shape[0])
     layers = []
     for group in groups:
         typography = infer_typography(image, group.largest)
@@ -156,6 +158,7 @@ def write_sound_effects(edit: Edit, page: str, image: np.ndarray, groups: list[S
             entity,
             c.DetectionAnalysis(origin=c.generated(gen), labels=[c.DetectionLabel(kind=c.RegionKinds.TEXT, confidence=group.score)]),
         )
+        write_glyph_mask(edit, entity, union_masks([member.mask for member in group.members], page_size), page_size)
         content = edit.add_text_content(page, At.END)
         layer = edit.add_text_layer(
             page,
@@ -360,11 +363,13 @@ class SoundEffectsStage(StageProcessor):
         if input.sound_effects != "redraw":
             return True
         layer = redraw_layer(input.scene, input.page)
-        # A forced run (Redo) draws the lettering again, but never over a layer the user edited.
-        if layer is not None and (not input.force or input.scene.user_authored(layer)):
-            return True
-        if layer is not None:  # the forced run redraws the layer, or drops it when nothing is left to letter
-            return False
+        # A forced run (Redo) or a new model draws the lettering again, but never over a layer the user edited.
+        if layer is not None:
+            if input.scene.user_authored(layer):
+                return True
+            if not input.force and same_model(input.scene.asset(layer, "source"), provider):
+                return True
+            return False  # redraws the layer, or drops it when nothing is left to letter
         meta = input.scene.page(input.page)
         return not redraw_targets(input, int(meta.width), int(meta.height))
 

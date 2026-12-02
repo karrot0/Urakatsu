@@ -32,12 +32,14 @@ from PIL import Image
 
 from urakatsu.core.styles import STYLES
 from urakatsu.pipeline import lettering
+from urakatsu.pipeline.glyphs import blank_other_glyphs, crop_glyph_mask, page_glyph_masks
+from urakatsu.pipeline.rich_text import extract_source_spans
 from urakatsu.pipeline.scope import geometry_extents
 from urakatsu.providers.base import FontReading, LetteringProvider, Provider
 from urakatsu.scene import Relations, Snapshot
 from urakatsu.scene import components as c
 
-from .base import StageInput, StageProcessor, finish, generation
+from .base import StageInput, StageProcessor, finish, generation, same_model
 from .ocr import VERTICAL_ASPECT
 from .sound_effects import ROLE as SOUND_EFFECT_ROLE
 from .watermarks import page_image
@@ -149,8 +151,14 @@ class LetteringStage(StageProcessor):
         return bool(targets) and all(input.scene.has(target.region, c.LetteringAnalysis) for target in targets)
 
     def skip(self, input: StageInput, provider: Provider) -> bool:
-        # A page that is already read is not read again, unless the run is forced (Redo).
-        return not _targets(input) or (not input.force and self.done(input))
+        # A page that is already read is not read again, unless the run is forced (Redo)
+        # or a different lettering model is selected.
+        targets = _targets(input)
+        if not targets:
+            return True
+        if input.force or not self.done(input):
+            return False
+        return all(same_model(input.scene.component(target.region, c.LetteringAnalysis), provider) for target in targets)
 
     async def process(self, input: StageInput, provider: Provider):
         if not isinstance(provider, LetteringProvider):

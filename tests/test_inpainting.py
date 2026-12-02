@@ -729,6 +729,7 @@ def test_a_bubble_with_no_text_of_its_own_is_not_carried_across():
 
 
 def test_a_forced_run_paints_a_generated_cleanup_again_but_not_the_users(tmp_path):
+    from types import SimpleNamespace
     from urakatsu.pipeline.stages.base import generation
 
     stage = InpaintingStage()
@@ -737,6 +738,7 @@ def test_a_forced_run_paints_a_generated_cleanup_again_but_not_the_users(tmp_pat
     snapshot = session.snapshot()
     assert stage.done(make_input(snapshot, page))
     assert stage.skip(StageInput(snapshot, page, None, None, ImageCache(), force=True), None)
+    assert stage.skip(make_input(snapshot, page), SimpleNamespace(id="other-model"))
 
     (tmp_path / "generated").mkdir()
     session, page = make_page_session(tmp_path / "generated", cleanup=False)
@@ -746,6 +748,8 @@ def test_a_forced_run_paints_a_generated_cleanup_again_but_not_the_users(tmp_pat
     edit.set_asset(entity, "source", AssetInput(data=encode_png(Image.new("RGBA", (8, 8))), media_type="image/png", metadata=AssetMetadata(width=8, height=8)))
     snapshot = session.commit(edit.finish())
     assert stage.skip(make_input(snapshot, page), None)
+    assert stage.skip(make_input(snapshot, page), SimpleNamespace(id="test"))
+    assert not stage.skip(make_input(snapshot, page), SimpleNamespace(id="other-model"))
     assert not stage.skip(StageInput(snapshot, page, None, None, ImageCache(), force=True), None)
 
 

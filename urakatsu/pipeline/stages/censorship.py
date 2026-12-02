@@ -29,7 +29,7 @@ from urakatsu.providers.base import Provider
 from urakatsu.scene import At, Patch, Snapshot
 from urakatsu.scene import components as c
 
-from .base import StageInput, StageProcessor, finish, generation
+from .base import StageInput, StageProcessor, finish, generation, same_model
 from .inpainting import EDIT_CONTEXT, EDIT_CONTEXT_MIN, _clear_outside, fill_region
 from .watermarks import page_image, watermark_layer
 
@@ -58,7 +58,8 @@ def _asset(data: bytes, width: int, height: int) -> c.AssetInput:
 
 class CensorDetectionStage(StageProcessor):
     def skip(self, input: StageInput, provider: Provider) -> bool:
-        return self.done(input) and not input.force
+        asset = input.scene.asset(input.page, CENSOR_MASK)
+        return asset is not None and not input.force and same_model(asset, provider)
 
     def done(self, input: StageInput) -> bool:
         return input.scene.asset(input.page, CENSOR_MASK) is not None
@@ -136,9 +137,12 @@ class DecensorStage(StageProcessor):
         if input.inpainting_mask is not None:
             return False
         layer = decensor_layer(input.scene, input.page)
-        # A forced run (Redo) repaints the page, but never over a layer the user edited.
-        if layer is not None and (not input.force or input.scene.user_authored(layer)):
-            return True
+        # A forced run (Redo) or a new model repaints the page, but never over a layer the user edited.
+        if layer is not None:
+            if input.scene.user_authored(layer):
+                return True
+            if not input.force and same_model(input.scene.asset(layer, SOURCE), provider):
+                return True
         mask = input.images.get(input.scene, input.page, CENSOR_MASK)
         return mask is None or not np.asarray(mask.convert("L")).any()
 

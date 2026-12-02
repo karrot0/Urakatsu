@@ -32,7 +32,7 @@ from urakatsu.providers.base import Provider
 from urakatsu.scene import At, Patch, Snapshot
 from urakatsu.scene import components as c
 
-from .base import StageInput, StageProcessor, finish, generation
+from .base import StageInput, StageProcessor, finish, generation, same_model
 
 log = logging.getLogger(__name__)
 
@@ -96,8 +96,12 @@ class WatermarksStage(StageProcessor):
 
     def skip(self, input: StageInput, provider: Provider) -> bool:
         layer = watermark_layer(input.scene, input.page)
-        # A forced run (Redo) removes the marks again, but never over a layer the user edited.
-        return layer is not None and (not getattr(input, "force", False) or input.scene.user_authored(layer))
+        if layer is None:
+            return False
+        # A forced run (Redo) or a new model removes the marks again, but never over a layer the user edited.
+        if input.scene.user_authored(layer):
+            return True
+        return not getattr(input, "force", False) and same_model(input.scene.asset(layer, SOURCE), provider)
 
     def done(self, input: StageInput) -> bool:
         return watermark_layer(input.scene, input.page) is not None

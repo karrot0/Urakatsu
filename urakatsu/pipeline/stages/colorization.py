@@ -28,7 +28,7 @@ from urakatsu.providers.base import Provider
 from urakatsu.scene import At, Patch, Snapshot
 from urakatsu.scene import components as c
 
-from .base import StageInput, StageProcessor, finish, generation
+from .base import StageInput, StageProcessor, finish, generation, same_model
 from .censorship import SOURCE, _asset, _png, _visible_over, cleanup_layer, decensor_layer
 from .inpainting import TEXT_FLAT_FILL_PAD, _clear_outside
 from .watermarks import page_image, watermark_layer
@@ -95,9 +95,11 @@ def paint_over_paper(image: Image.Image, color: Image.Image, free_text: np.ndarr
 class ColorizationStage(StageProcessor):
     def skip(self, input: StageInput, provider: Provider) -> bool:
         layer = color_layer(input.scene, input.page)
-        # A forced run (Redo) repaints the page, but never over a layer the user edited.
+        # A forced run (Redo) or a new model repaints the page, but never over a layer the user edited.
         if layer is not None:
-            return not input.force or input.scene.user_authored(layer)
+            if input.scene.user_authored(layer):
+                return True
+            return not input.force and same_model(input.scene.asset(layer, SOURCE), provider)
         source = page_image(input)
         return source is None or (not input.force and is_colored(source))
 

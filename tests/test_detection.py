@@ -1015,6 +1015,34 @@ def test_a_page_with_text_is_done_and_a_forced_run_detects_it_again(tmp_path):
     assert not DetectionStage().skip(StageInput(snapshot, page, None, None, ImageCache(), force=True), None)
 
 
+def test_switching_detection_model_ignores_skip_until_rerun_with_new_model(tmp_path):
+    from types import SimpleNamespace
+
+    session, page = _detected_page(tmp_path, [(10, 10, 90, 40)])
+    stage = DetectionStage()
+    snapshot = session.snapshot()
+    same = SimpleNamespace(id=det.MODEL_NAME)
+    other = SimpleNamespace(id="dbnet-resnet34")
+
+    assert stage.skip(StageInput(snapshot, page, None, None, ImageCache()), same)
+    assert not stage.skip(StageInput(snapshot, page, None, None, ImageCache()), other)
+
+    # Re-detecting with the new model records it so a second run with the same model skips again.
+    stage_input = StageInput(snapshot, page, None, None, ImageCache())
+    image = stage_input.images.get(snapshot, page, "source")
+    found = LayoutDetections(200, 200, [_detection("text", 0.9, (10, 10, 90, 40))])
+    snapshot = session.commit(det.build_patch(stage_input, image, found, det.generation(det.PRODUCER, other.id)))
+    assert stage.skip(StageInput(snapshot, page, None, None, ImageCache()), other)
+    assert not stage.skip(StageInput(snapshot, page, None, None, ImageCache()), same)
+
+    # A page whose only remaining blocks were edited by the user still skips on model switch.
+    (layer,) = snapshot.text_layers(page)
+    edit = snapshot.edit()
+    edit.set(snapshot.layer_content(layer), c.Translation(text=c.Authored.user("Mine"), language="en"))
+    snapshot = session.commit(edit.finish())
+    assert stage.skip(StageInput(snapshot, page, None, None, ImageCache()), same)
+
+
 def test_forced_detection_replaces_its_blocks_and_keeps_the_ones_the_user_edited(tmp_path):
     session, page = _detected_page(tmp_path, [(10, 10, 90, 40), (10, 100, 90, 130)])
     snapshot = session.snapshot()

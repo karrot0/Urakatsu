@@ -72,7 +72,7 @@ from urakatsu.scene import (
 )
 from urakatsu.scene.components import is_user
 
-from .base import StageInput, StageProcessor, finish, generation
+from .base import StageInput, StageProcessor, finish, generation, same_model
 from .watermarks import page_image, watermark_layer
 
 PRODUCER = "dev.koharu.pipeline.inpainting"
@@ -147,8 +147,12 @@ class InpaintingStage(StageProcessor):
         if input.inpainting_mask is not None:
             return False
         cleanup = self._cleanup(input)
-        # A forced run (Redo) paints the page again, but never over a cleanup the user painted.
-        return cleanup is not None and (not input.force or input.scene.user_authored(cleanup))
+        if cleanup is None:
+            return False
+        # A forced run (Redo) or a new model paints the page again, but never over a cleanup the user painted.
+        if input.scene.user_authored(cleanup):
+            return True
+        return not input.force and same_model(input.scene.asset(cleanup, SOURCE), provider)
 
     def done(self, input: StageInput) -> bool:
         return input.inpainting_mask is None and self._cleanup(input) is not None
