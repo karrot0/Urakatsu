@@ -35,6 +35,8 @@ from urakatsu.providers.base import (
     ProviderSettings,
     TranslationProvider,
 )
+from urakatsu.providers.translation.backend import TranslationContext, TranslationRequest, TranslationTerm
+from urakatsu.providers.translation.base import TranslatorProvider
 from urakatsu.core.config import save_config
 from urakatsu.remote import CLOUD, REMOTE, client as remote_client, cloud, wire
 from urakatsu.remote.worker import Worker, create_app
@@ -103,6 +105,25 @@ class ExhaustedInpainter(InpaintingProvider):
 
 class LocalTranslator(TranslationProvider):
     id = "local-translator"
+
+
+class EchoLlm(TranslatorProvider):
+    """A language model a worker can run: echoes what reached it."""
+
+    id = "echo-llm"
+    name = "Echo LLM"
+    remotable = True
+
+    def _remote_methods(self, remote):
+        async def translate(request, generation):
+            return await asyncio.to_thread(remote.translate, request, generation)
+
+        return {"_translate": translate}
+
+    async def _translate(self, request, generation):
+        image = f"{request.image.width}x{request.image.height}" if request.image is not None else "none"
+        extra = f"{len(request.context)}:{request.glossary[0].note}:{sorted(request.sound_effects)}:{request.source_language.tag}"
+        return [f"{segment}>{request.target_language.tag}|{image}|t={generation.temperature}|{extra}" for segment in request.segments]
 
 
 class EchoBarDetector(CensorDetectionProvider):
@@ -179,7 +200,7 @@ class SharedClient:
 def worker(monkeypatch):
     registry = Registry()
     registry._discovered = True
-    for cls in (EchoDetector, EchoOcr, SlowOcr, EchoInpainter, ExhaustedInpainter, EchoBarDetector, EchoDecensor, EchoColorizer):
+    for cls in (EchoDetector, EchoOcr, SlowOcr, EchoInpainter, ExhaustedInpainter, EchoBarDetector, EchoDecensor, EchoColorizer, EchoLlm):
         registry.add(cls)
     instance = Worker(PipelineConfig(device="cpu"), RuntimeManager("cpu"), registry)
     with TestClient(create_app(instance, TOKEN)) as http:
@@ -402,6 +423,62 @@ async def test_worker_out_of_memory_reaches_the_pipeline_as_such(worker):
     with pytest.raises(OutOfMemory) as raised:
         provider._inpaint(page(), np.ones((48, 64), np.uint8))
     assert is_out_of_memory(raised.value)
+
+
+def _request(image=None) -> TranslationRequest:
+    return TranslationRequest(
+        segments=["こんにちは", "ドン"],
+        target_language="en-US",
+        source_language="ja",
+        context=[TranslationContext("前", "before")],
+        glossary=[TranslationTerm("先輩", "senpai", "keep it")],
+        sound_effects=frozenset({1}),
+        image=image,
+    )
+
+
+def test_a_translation_request_crosses_the_wire_whole():
+    original = _request()
+    back = TranslationRequest.from_json(json.loads(json.dumps(original.to_json())))
+    assert back == original
+
+
+async def test_a_language_model_translates_on_a_worker(worker):
+    instance, _, _ = worker
+    translator = remote(EchoLlm, translation={"generation": {"temperature": 0.3}})
+    await translator.load()
+    texts = await translator.translate(_request(page()))
+    assert texts == [
+        "こんにちは>en-US|64x48|t=0.3|1:keep it:[1]:ja-JP",
+        "ドン>en-US|64x48|t=0.3|1:keep it:[1]:ja-JP",
+    ]
+    assert await translator.translate(_request()) == [t.replace("64x48", "none") for t in texts]
+    assert "echo-llm" in [p["id"] for p in instance.info()["providers"]]
+
+
+def test_a_worker_does_not_run_hosted_translation_services():
+    from urakatsu.providers.translation.remote.openai_compatible import OpenAiCompatibleTranslator
+    from urakatsu.remote.worker import LoadRequest
+
+    registry = Registry()
+    registry._discovered = True
+    registry.add(EchoLlm)
+    registry.add(OpenAiCompatibleTranslator)
+    instance = Worker(PipelineConfig(device="cpu"), RuntimeManager("cpu"), registry)
+    assert [p["id"] for p in instance.info()["providers"]] == ["echo-llm"]
+    with pytest.raises(ValueError, match="hosted service"):
+        asyncio.run(instance.load(LoadRequest(stage="translation", provider=OpenAiCompatibleTranslator.id)))
+
+
+def test_the_local_llm_sends_a_worker_only_its_model_and_installed_entry(monkeypatch):
+    from urakatsu.providers.translation.local import LocalTranslator as Llm
+
+    assert REMOTE in Llm.runtimes_declared()
+    provider = Llm({"translation": {"model": {"model": "gemma4-12b-it"}, "instructions": "Keep honorifics", "target_language": "fr-FR"}}, None, REMOTE)
+    assert provider.worker_settings() == {"translation": {"model": provider.settings.translation.model.model_dump(mode="json")}}
+    assert provider.installed_model() is None  # a built-in model: the worker knows it
+    other = Llm({"translation": {"model": {"model": "someone/Some-GGUF:Q8_0"}}}, None, REMOTE)
+    assert other.installed_model() == "someone/Some-GGUF:Q8_0"
 
 
 async def test_unknown_provider_fails_the_load(worker):

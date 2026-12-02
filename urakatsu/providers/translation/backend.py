@@ -84,6 +84,41 @@ class TranslationRequest:
         if self.source_language is not None:
             self.source_language = Language.coerce(self.source_language)
 
+    def to_json(self) -> dict:
+        """Everything but the image, for a worker (``remote.client.RemoteModel.translate``)."""
+        return {
+            "segments": self.segments,
+            "target_language": self.target_language.tag,
+            "source_language": self.source_language.tag if self.source_language is not None else None,
+            "instructions": self.instructions,
+            "context": [vars(line) for line in self.context],
+            "glossary": [vars(term) for term in self.glossary],
+            "notes": self.notes,
+            "background": self.background,
+            "story": self.story,
+            "summarize": self.summarize,
+            "image_dimension": self.image_dimension,
+            "sound_effects": sorted(self.sound_effects),
+        }
+
+    @classmethod
+    def from_json(cls, data: dict, image: Optional[Image.Image] = None) -> "TranslationRequest":
+        return cls(
+            segments=list(data["segments"]),
+            target_language=data["target_language"],
+            source_language=data.get("source_language"),
+            instructions=data.get("instructions"),
+            context=[TranslationContext(**line) for line in data.get("context") or []],
+            glossary=[TranslationTerm(**term) for term in data.get("glossary") or []],
+            notes=list(data.get("notes") or []),
+            background=list(data.get("background") or []),
+            story=list(data.get("story") or []),
+            summarize=bool(data.get("summarize")),
+            image=image,
+            image_dimension=int(data.get("image_dimension") or MAX_IMAGE_DIMENSION),
+            sound_effects=frozenset(int(i) for i in data.get("sound_effects") or ()),
+        )
+
     def prepare_image(self) -> None:
         """Caps the longest side at ``image_dimension`` (``MAX_IMAGE_DIMENSION`` upstream)."""
         if self.image is None:

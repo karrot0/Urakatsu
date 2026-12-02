@@ -141,6 +141,9 @@ class LocalTranslator(TranslatorProvider):
     stage: ClassVar[Stage] = Stage.TRANSLATION
     description: ClassVar[str] = "On-device GGUF translation models (llama.cpp)"
     runtimes: ClassVar[tuple[str, ...]] = ("llama",)
+    # A Urakatsu worker can run the model (Settings, Translation, runtime menu); hosted
+    # translation providers stay here, since their keys never leave this machine.
+    remotable: ClassVar[bool] = True
 
     @classmethod
     def accepts(cls, facts) -> Optional[str]:
@@ -156,6 +159,24 @@ class LocalTranslator(TranslatorProvider):
         self._template: str = ""
         self._bos = ""
         self._eos = ""
+
+    # -- worker ----------------------------------------------------------------------------------
+
+    def _remote_methods(self, remote) -> dict[str, Any]:
+        async def translate(request: TranslationRequest, generation: GenerationConfig) -> list[str]:
+            return await asyncio.to_thread(remote.translate, request, generation)
+
+        return {"_translate": translate}
+
+    def installed_model(self) -> Optional[str]:
+        """The selected model when it came from the Models page (built-in ones are in ``MODELS``)."""
+        model = self._selection().model
+        return model if model and all(d.id != model for d in MODELS) else None
+
+    def worker_settings(self) -> dict[str, Any]:
+        """Only the model selection: language, instructions and sampling travel with each request,
+        so changing them does not load the model again on the worker."""
+        return {"translation": {"model": self._selection().model_dump(mode="json")}}
 
     # -- weights ---------------------------------------------------------------------------------
 

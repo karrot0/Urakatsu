@@ -90,6 +90,7 @@ ROLES: tuple[tuple[str, Stage], ...] = (
     ("censor_detection", Stage.CENSOR_DETECTION),
     ("decensor", Stage.DECENSOR),
     ("colorization", Stage.COLORIZATION),
+    ("translation", Stage.TRANSLATION),
 )
 
 

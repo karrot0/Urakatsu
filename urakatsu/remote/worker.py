@@ -1,5 +1,5 @@
-"""``urakatsu worker``: serves this machine's detection, OCR, inpainting, censor bar and
-colorization models to Urakatsu apps elsewhere (their ``remote`` runtime, ``client.RemoteModel``).
+"""``urakatsu worker``: serves this machine's detection, OCR, inpainting, censor bar,
+colorization and local translation (LLM) models to Urakatsu apps elsewhere (their ``remote`` runtime, ``client.RemoteModel``).
 
 API (every route needs ``Authorization: Bearer <token>`` unless the worker runs without one):
 
@@ -14,6 +14,7 @@ API (every route needs ``Authorization: Bearer <token>`` unless the worker runs 
     POST   /v1/models/{id}/colorize     image (PNG), reference? (PNG)           -> job
     POST   /v1/models/{id}/detect_censorship  image (PNG)                       -> job (npz mask)
     POST   /v1/models/{id}/decensor     image (PNG), mask (npz), white          -> job
+    POST   /v1/models/{id}/translate    request (JSON), generation (JSON), image? (PNG) -> job ({texts})
     GET    /v1/files/{sha256}           {received, complete}
     PUT    /v1/files/{sha256}?name&size&offset   the next part of a file    -> {received, complete}
     GET    /v1/jobs/{job}?wait=s        {job, state: running | done | failed, failure}
@@ -86,7 +87,7 @@ from . import OFFLOADED, PROTOCOL, wire
 
 log = logging.getLogger(__name__)
 
-STAGES = (Stage.DETECTION, Stage.OCR, Stage.INPAINTING, Stage.CENSOR_DETECTION, Stage.DECENSOR, Stage.COLORIZATION)
+STAGES = (Stage.DETECTION, Stage.OCR, Stage.INPAINTING, Stage.CENSOR_DETECTION, Stage.DECENSOR, Stage.COLORIZATION, Stage.TRANSLATION)
 # Seconds a poll may wait for its job: well under the 100 s that Cloudflare keeps a request open.
 MAX_WAIT = 25.0
 JOB_TTL = 600.0
@@ -129,7 +130,11 @@ def failed(error: BaseException, status: int = 500) -> JSONResponse:
 
 
 def local(cls: type[Provider]) -> bool:
-    """Whether a worker can run ``cls`` itself (not a model only Urakatsu Cloud runs)."""
+    """Whether a worker can run ``cls`` itself (not a model only Urakatsu Cloud runs). Of the
+    translation providers only the remotable one (the local LLM) runs here: the hosted ones
+    need the app's API keys, which never leave its machine."""
+    if Stage.parse(cls.stage) is Stage.TRANSLATION and not cls.remotable:
+        return False
     return not cls.runtimes or any(runtime not in OFFLOADED for runtime in cls.runtimes)
 
 
@@ -229,9 +234,11 @@ class Worker:
     async def load(self, request: LoadRequest) -> Model:
         stage = Stage.parse(request.stage)
         if stage not in STAGES:
-            raise ValueError(f"a worker runs detection, OCR, inpainting, censor bar and colorization models, not {stage.value}")
+            raise ValueError(f"a worker runs detection, OCR, inpainting, censor bar, colorization and local translation models, not {stage.value}")
         cls = self.registry.get(stage, request.provider)
         if not local(cls):
+            if stage is Stage.TRANSLATION:
+                raise ValueError(f"{cls.id} is a hosted service: the app calls it itself, not through a worker")
             raise ValueError(f"{cls.id} runs only on Urakatsu Cloud, not on a worker")
         identifier = model_id(stage, cls.id, request.settings)
         existing = self.models.get(identifier)
@@ -247,14 +254,15 @@ class Worker:
 
     def provider(self, cls: type[Provider], request: LoadRequest) -> Provider:
         """``cls`` with the request's settings on this machine's runtime, its installed model registered."""
+        provider = cls(self.uploaded(request.settings), self.runtimes, self.runtime_for(cls))
         if request.installed is not None:
             from urakatsu.catalog.installed import InstalledModel, InstalledModels
 
             installed = InstalledModel.model_validate(request.installed)
-            if installed.id != request.settings.get("model"):
+            if installed.id != provider.installed_model():
                 raise ValueError(f"the installed model sent is {installed.id}, not the one the settings name")
             InstalledModels(self.runtimes.store).add(installed)  # its files download when the model loads
-        return cls(self.uploaded(request.settings), self.runtimes, self.runtime_for(cls))
+        return provider
 
     # -- files sent by the app ------------------------------------------------------------------
 
@@ -560,6 +568,26 @@ def create_app(worker: Worker, token: Optional[str], preload: Optional[list[Load
         except Exception as error:  # noqa: BLE001
             return failed(error, 400)
         return started(worker.submit(model, model.provider._reconstruct, (pixels, region, white), lambda result: (wire.encode_image(result), wire.PNG)))
+
+    @app.post("/v1/models/{identifier}/translate")
+    async def translate(identifier: str, request: str = Form(...), generation: str = Form("{}"), image: Optional[UploadFile] = File(None)):
+        model = worker.ready(identifier)
+        if model is None:
+            return gone(identifier)
+        try:
+            from urakatsu.core.config import GenerationConfig
+            from urakatsu.providers.translation.backend import TranslationRequest
+
+            page = wire.decode_image(await image.read()) if image is not None else None
+            parsed = TranslationRequest.from_json(json.loads(request), page)
+            options = GenerationConfig.model_validate_json(generation)
+        except Exception as error:  # noqa: BLE001
+            return failed(error, 400)
+
+        def run(parsed, options):  # ``_translate`` is a coroutine; jobs run on a thread
+            return asyncio.run(model.provider._translate(parsed, options))
+
+        return started(worker.submit(model, run, (parsed, options), lambda texts: as_json({"texts": list(texts)})))
 
     @app.get("/v1/files/{digest}")
     async def file_state(digest: str):

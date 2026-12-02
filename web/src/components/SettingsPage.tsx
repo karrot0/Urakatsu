@@ -350,9 +350,15 @@ function selectedRuntime(provider: ProviderInfo, draft: Config): string {
 
 const WORKER_KINDS: Record<Worker["kind"], string> = { kaggle: "Kaggle", colab: "Colab", manual: "Your machine" };
 
+/** Where a provider's settings are kept: translation providers' with their service settings
+ * (PipelineConfig.settings_for), every other model's with its processor profile. */
+function settingsMap(provider: ProviderInfo): "processorJson" | "providersJson" {
+  return provider.stage === "translation" ? "providersJson" : "processorJson";
+}
+
 /** The worker a model on the remote runtime was assigned to in its runtime menu, if any. */
 function assignedWorker(provider: ProviderInfo, draft: Config): string | undefined {
-  const id = parseJson(draft.processorJson[provider.id]).remote_worker;
+  const id = parseJson(draft[settingsMap(provider)][provider.id]).remote_worker;
   return typeof id === "string" && id ? id : undefined;
 }
 
@@ -370,7 +376,8 @@ function RuntimeSelect({ provider, draft, update }: { provider?: ProviderInfo; d
     return [...choices, { value: REMOTE, label: "Worker address", detail: "Enter below" }];
   });
   const choose = (value: string) => {
-    const settings = parseJson(draft.processorJson[provider.id]);
+    const map = settingsMap(provider);
+    const settings = parseJson(draft[map][provider.id]);
     delete settings.remote_worker;
     let next = value;
     if (value.startsWith(`${REMOTE}:`)) {
@@ -379,7 +386,7 @@ function RuntimeSelect({ provider, draft, update }: { provider?: ProviderInfo; d
       delete settings.remote_url; // the worker's address comes from Settings, Workers
       delete settings.remote_api_key;
     }
-    update({ runtimes: { ...draft.runtimes, [provider.id]: next }, processorJson: { ...draft.processorJson, [provider.id]: JSON.stringify(settings) } });
+    update({ runtimes: { ...draft.runtimes, [provider.id]: next }, [map]: { ...draft[map], [provider.id]: JSON.stringify(settings) } } as Partial<Config>);
   };
   return (
     <Select
@@ -864,7 +871,7 @@ function SchemaSection({
   // Urakatsu Cloud runs its models with its own settings: the model's options do not apply there.
   if (map === "processorJson" && runtime === CLOUD) return null;
   // A model assigned to one of the app's workers needs no address of its own.
-  const assigned = map === "processorJson" && runtime === REMOTE && assignedWorker(provider, draft) !== undefined;
+  const assigned = runtime === REMOTE && assignedWorker(provider, draft) !== undefined;
   const fields = Object.entries(schema.properties ?? {}).filter(
     ([key, property]) => key !== "translation" && !omit.includes(key) && (!property.runtimes || (property.runtimes.includes(runtime) && !(assigned && property.runtimes.includes(REMOTE)))),
   );
@@ -1182,6 +1189,9 @@ function Translation({ draft, update }: { draft: Config; update: (patch: Partial
           </PreferenceRow>
         )}
       </PreferenceSection>
+      {provider?.id === "local" && selectedRuntime(provider, draft) === REMOTE && (
+        <SchemaSection provider={provider} map="providersJson" draft={draft} update={update} title="Worker" description="Where the model runs when no worker from Settings, Workers is picked." omit={["model"]} />
+      )}
       <PreferenceSection title="Output">
         <PreferenceRow title="Target language">
           <Select label="Target language" value={draft.targetLanguage} options={languages} onChange={(targetLanguage) => update({ targetLanguage })} />

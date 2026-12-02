@@ -36,6 +36,7 @@ its runtime, so a remote run produces what a local one would.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -131,11 +132,11 @@ def load_request(provider: "Provider") -> dict[str, Any]:
     body: dict[str, Any] = {
         "stage": provider.stage.value,
         "provider": provider.id,
-        "settings": provider.settings.model_dump(mode="json", exclude=CONNECTION_SETTINGS),
+        "settings": provider.worker_settings(),
     }
     for key, path in provider.remote_files().items():
         body["settings"][key] = f"upload:{digest(path)}/{path.name}"
-    model = getattr(provider.settings, "model", None)
+    model = provider.installed_model()
     if model:
         from urakatsu.catalog.installed import InstalledModels
 
@@ -416,3 +417,11 @@ class RemoteModel:
         if reference is not None:
             files["reference"] = ("reference.png", wire.encode_image(reference), wire.PNG)
         return wire.decode_image(self._call("colorize", files=files))
+
+    def translate(self, request: Any, generation: Any) -> list[str]:
+        """One page's translation by a language model on the worker, which fits the prompt to its
+        own context window (``LocalTranslator._fit``)."""
+        files = {"image": ("page.png", wire.encode_image(request.image), wire.PNG)} if request.image is not None else None
+        data = {"request": json.dumps(request.to_json(), ensure_ascii=False), "generation": generation.model_dump_json()}
+        texts = self._call("translate", data=data, files=files)["texts"]
+        return [str(text) for text in texts]
