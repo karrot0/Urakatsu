@@ -28,11 +28,11 @@ BUILTIN_MODULES = (
     "urakatsu.providers.detection.dbnet_resnet34",
     "urakatsu.providers.detection.charspot_detector",
     # OCR, in display order
+    "urakatsu.providers.ocr.hayai_ocr",
     "urakatsu.providers.ocr.paddle_ocr_vl",
     "urakatsu.providers.ocr.manga_ocr",
     "urakatsu.providers.ocr.manga_ocr_cpt",
     "urakatsu.providers.ocr.baberu_ocr",
-    "urakatsu.providers.ocr.hayai_ocr",
     "urakatsu.providers.ocr.charspot_ocr",
     # inpainting
     "urakatsu.providers.inpainting.lama",
@@ -59,7 +59,7 @@ BUILTIN_MODULES = (
 # config.rs: the first entry of each list is the stage default.
 DEFAULTS: dict[Stage, str] = {
     Stage.DETECTION: "koharu-layout-rfdetr-seg-2xl",
-    Stage.OCR: "paddleocr-vl-1.6",
+    Stage.OCR: "hayai-ocr",
     Stage.TRANSLATION: "local",
     Stage.INPAINTING: "lama",
     Stage.WATERMARKS: "yolo26-watermark",

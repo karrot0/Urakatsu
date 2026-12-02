@@ -460,7 +460,7 @@ def test_saving_settings_preloads_only_what_changed(monkeypatch):
     workers.sync(assigned_config(ocr="colab"))
     workers.sync(assigned_config(ocr="colab"))  # nothing changed: nothing sent
     workers.sync(assigned_config(ocr="colab", inpainting="colab"))
-    assert [providers for _, providers in sent] == [["paddleocr-vl-1.6"], ["paddleocr-vl-1.6", "lama"]]
+    assert [providers for _, providers in sent] == [["hayai-ocr"], ["hayai-ocr", "lama"]]
 
 
 def test_the_workers_page_says_what_each_worker_runs(monkeypatch):

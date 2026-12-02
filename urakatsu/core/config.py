@@ -217,7 +217,7 @@ class PipelineConfig(BaseModel):
     # Loaded models are unloaded after this many minutes without a run; 0 keeps them loaded.
     idle_unload_minutes: int = Field(default=15, ge=0)
     detection: ModelChoice = Field(default_factory=lambda: ModelChoice(model="koharu-layout-rfdetr-seg-2xl"))
-    ocr: ModelChoice = Field(default_factory=lambda: ModelChoice(model="paddleocr-vl-1.6"))
+    ocr: ModelChoice = Field(default_factory=lambda: ModelChoice(model="hayai-ocr"))
     translation: TranslationConfig = Field(default_factory=TranslationConfig)
     inpainting: ModelChoice = Field(default_factory=lambda: ModelChoice(model="lama"))
     fill: ModelChoice = Field(default_factory=lambda: ModelChoice(model=""))
