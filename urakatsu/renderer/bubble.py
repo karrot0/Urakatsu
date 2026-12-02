@@ -578,11 +578,16 @@ def geometry_frame(geometry: Geometry, angle_degrees: Optional[float] = None) ->
         math.hypot(*left) - height
     ) <= length_tolerance
     perpendicular = abs(top[0] * right[0] + top[1] * right[1]) <= width * height * 1e-6
+    # A rotated (top_left, top_right, bottom_right, bottom_left) frame is clockwise in screen
+    # coordinates (+x right, +y down). Counter-clockwise 4-point polygons—such as rectangular
+    # outer contours traced by Suzuki-Abe in mask_geometry—are not oriented frames; treating
+    # their first edge (top-left -> bottom-left) as the top edge would rotate text by +90°.
+    clockwise = (top[0] * right[1] - top[1] * right[0]) > 0.0
     diagonals_bisect = (
         abs((top_left.x + bottom_right.x) - (top_right.x + bottom_left.x)) <= length_tolerance
         and abs((top_left.y + bottom_right.y) - (top_right.y + bottom_left.y)) <= length_tolerance
     )
-    if not opposite_lengths_match or not perpendicular or not diagonals_bisect:
+    if not opposite_lengths_match or not perpendicular or not clockwise or not diagonals_bisect:
         bounds = geometry_bounds(geometry)
         return GeometryFrame(bounds=bounds, angle_degrees=0.0) if bounds is not None else None
 

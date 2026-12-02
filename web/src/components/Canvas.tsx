@@ -89,8 +89,11 @@ function orientedBox(points: Pt[]): { box: OBox; quad: boolean } {
     const w = Math.hypot(top.x, top.y);
     const h = Math.hypot(right.x, right.y);
     const square = Math.abs(top.x * right.x + top.y * right.y) <= w * h * 1e-3;
+    // Only clockwise (TL -> TR -> BR -> BL) quads carry an orientation; counter-clockwise
+    // 4-point contours (e.g. rectangular masks from mask_geometry) fall back to upright bounds.
+    const clockwise = top.x * right.y - top.y * right.x > 0;
     const parallel = Math.abs(tl.x + br.x - tr.x - bl.x) < 0.5 && Math.abs(tl.y + br.y - tr.y - bl.y) < 0.5;
-    if (w > 0 && h > 0 && square && parallel) return { box: { cx: (tl.x + br.x) / 2, cy: (tl.y + br.y) / 2, w, h, angle: Math.atan2(top.y, top.x) }, quad: true };
+    if (w > 0 && h > 0 && square && clockwise && parallel) return { box: { cx: (tl.x + br.x) / 2, cy: (tl.y + br.y) / 2, w, h, angle: Math.atan2(top.y, top.x) }, quad: true };
   }
   const b = boundsOf(points);
   return { box: { cx: b.x + b.width / 2, cy: b.y + b.height / 2, w: b.width, h: b.height, angle: 0 }, quad: false };

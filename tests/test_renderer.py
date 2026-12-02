@@ -402,6 +402,57 @@ def test_rotated_rectangle_preserves_layout_dimensions_and_angle():
     assert frame.angle_degrees == pytest.approx(90.0)
 
 
+def test_counter_clockwise_rectangle_contour_stays_upright():
+    # Suzuki-Abe outer contours (mask_geometry on box-only bubble masks) wind counter-clockwise:
+    # top-left -> bottom-left -> bottom-right -> top-right. They must not be treated as +90° quads.
+    geometry = Geometry(
+        points=[
+            c.Point(x=560.0, y=199.0),
+            c.Point(x=560.0, y=359.0),
+            c.Point(x=923.0, y=359.0),
+            c.Point(x=923.0, y=199.0),
+        ]
+    )
+    frame = B.geometry_frame(geometry, None)
+    assert frame is not None
+    assert frame.bounds.x == pytest.approx(560.0)
+    assert frame.bounds.y == pytest.approx(199.0)
+    assert frame.bounds.width == pytest.approx(363.0)
+    assert frame.bounds.height == pytest.approx(160.0)
+    assert frame.angle_degrees == pytest.approx(0.0)
+
+
+def test_box_detector_bubble_mask_renders_upright_text(tmp_path, shared_fonts):
+    import numpy as np
+    from urakatsu.core.results import LayoutMask
+    from urakatsu.pipeline.stages.detection import mask_geometry
+
+    mask = LayoutMask(x=20, y=20, width=140, height=70, pixels=np.full((70, 140), 255, dtype=np.uint8))
+    balloon_geometry = mask_geometry(mask)
+    assert balloon_geometry is not None and len(balloon_geometry.points) == 4
+
+    session = Session(tmp_path)
+    edit = session.snapshot().edit()
+    page = edit.add_page(Page(label="p", width=200, height=120))
+    edit.set_asset(
+        page,
+        "source",
+        AssetInput(data=_png(200, 120), media_type="image/png", metadata=AssetMetadata(width=200, height=120)),
+    )
+    balloon = edit.add_analysis_region(page, At.END, RegionKinds.BUBBLE, balloon_geometry)
+    content = edit.add_text_content(page)
+    edit.set(content, Translation(text=Authored.user("What's wrong?"), language="en"))
+    layer = edit.add_text_layer(page, At.END, content, SceneTextLayout(kind=TextLayoutKind.PARAGRAPH))
+    edit.relate(Relations.FLOWS_IN, layer, balloon)
+    session.commit(edit.finish())
+
+    frame = Renderer(TypesettingConfig()).render(session.snapshot(), page)
+    text_layers = [item for item in frame.layers if item.is_text()]
+    assert len(text_layers) == 1
+    assert text_layers[0].kind.angle_degrees == pytest.approx(0.0)
+    assert text_layers[0].bounds.width > text_layers[0].bounds.height
+
+
 def test_flow_cells_split_the_frame_between_source_anchors():
     geometry = Geometry.rectangle(0.0, 0.0, 200.0, 100.0)
     frame = B.geometry_frame(geometry, None)
