@@ -279,7 +279,7 @@ class Gradient(_message.Message):
     def __init__(self, kind: _Optional[str] = ..., angle: _Optional[float] = ..., stops: _Optional[_Iterable[_Union[GradientStop, _Mapping]]] = ...) -> None: ...
 
 class Typography(_message.Message):
-    __slots__ = ("preferred_font", "font_weight", "font_style", "size", "auto_fit", "color", "stroke_color", "stroke_width", "alignment", "writing_mode", "authored", "fill_gradient", "stroke_gradient", "style")
+    __slots__ = ("preferred_font", "font_weight", "font_style", "size", "auto_fit", "color", "stroke_color", "stroke_width", "alignment", "writing_mode", "authored", "fill_gradient", "stroke_gradient", "style", "tracking", "line_height")
     PREFERRED_FONT_FIELD_NUMBER: _ClassVar[int]
     FONT_WEIGHT_FIELD_NUMBER: _ClassVar[int]
     FONT_STYLE_FIELD_NUMBER: _ClassVar[int]
@@ -294,6 +294,8 @@ class Typography(_message.Message):
     FILL_GRADIENT_FIELD_NUMBER: _ClassVar[int]
     STROKE_GRADIENT_FIELD_NUMBER: _ClassVar[int]
     STYLE_FIELD_NUMBER: _ClassVar[int]
+    TRACKING_FIELD_NUMBER: _ClassVar[int]
+    LINE_HEIGHT_FIELD_NUMBER: _ClassVar[int]
     preferred_font: str
     font_weight: int
     font_style: str
@@ -308,7 +310,9 @@ class Typography(_message.Message):
     fill_gradient: Gradient
     stroke_gradient: Gradient
     style: str
-    def __init__(self, preferred_font: _Optional[str] = ..., font_weight: _Optional[int] = ..., font_style: _Optional[str] = ..., size: _Optional[float] = ..., auto_fit: _Optional[bool] = ..., color: _Optional[str] = ..., stroke_color: _Optional[str] = ..., stroke_width: _Optional[float] = ..., alignment: _Optional[str] = ..., writing_mode: _Optional[str] = ..., authored: _Optional[bool] = ..., fill_gradient: _Optional[_Union[Gradient, _Mapping]] = ..., stroke_gradient: _Optional[_Union[Gradient, _Mapping]] = ..., style: _Optional[str] = ...) -> None: ...
+    tracking: float
+    line_height: float
+    def __init__(self, preferred_font: _Optional[str] = ..., font_weight: _Optional[int] = ..., font_style: _Optional[str] = ..., size: _Optional[float] = ..., auto_fit: _Optional[bool] = ..., color: _Optional[str] = ..., stroke_color: _Optional[str] = ..., stroke_width: _Optional[float] = ..., alignment: _Optional[str] = ..., writing_mode: _Optional[str] = ..., authored: _Optional[bool] = ..., fill_gradient: _Optional[_Union[Gradient, _Mapping]] = ..., stroke_gradient: _Optional[_Union[Gradient, _Mapping]] = ..., style: _Optional[str] = ..., tracking: _Optional[float] = ..., line_height: _Optional[float] = ...) -> None: ...
 
 class TextStyle(_message.Message):
     __slots__ = ("start", "end", "bold", "italic", "underline", "strikethrough", "color", "font", "scale", "gradient")

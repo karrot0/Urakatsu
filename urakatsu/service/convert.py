@@ -85,6 +85,8 @@ def typography_to_proto(view: Optional[TypographyView]) -> Optional[pb.Typograph
     _opt(message, "color", view.color)
     _opt(message, "stroke_color", view.stroke_color)
     _opt(message, "stroke_width", view.stroke_width)
+    _opt(message, "tracking", view.tracking)
+    _opt(message, "line_height", view.line_height)
     for key in ("fill_gradient", "stroke_gradient"):
         gradient = getattr(view, key)
         if gradient is not None:
@@ -118,6 +120,8 @@ def typography_from_proto(message: pb.Typography) -> dict[str, Any]:
         "stroke_width": message.stroke_width if message.HasField("stroke_width") else None,
         "alignment": message.alignment or None,
         "writing_mode": message.writing_mode or None,
+        "tracking": message.tracking if message.HasField("tracking") else None,
+        "line_height": message.line_height if message.HasField("line_height") else None,
         "style": message.style or None,
         "fill_gradient": _gradient_from_proto(message, "fill_gradient"),
         "stroke_gradient": _gradient_from_proto(message, "stroke_gradient"),

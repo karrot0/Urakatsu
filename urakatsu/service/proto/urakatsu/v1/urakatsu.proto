@@ -212,6 +212,8 @@ message Typography {
   Gradient fill_gradient = 12;      // unset: the solid color
   Gradient stroke_gradient = 13;    // unset: the solid stroke color
   string style = 14;                // lettering style (antique, mincho, gothic, ...) whose font the text takes where it sets none; "" for none
+  optional double tracking = 15;    // space after each character, in thousandths of an em (negative sets them closer); unset is 0
+  optional double line_height = 16; // leading, as a multiple of the size (1.2 = 120%); unset is automatic, 1.2
 }
 
 // Rich text formatting over [start, end) of a text, in code points (Unicode scalar values).

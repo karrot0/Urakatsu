@@ -31,6 +31,33 @@ function offsetOf(root: HTMLElement, node: Node, offset: number): number {
   return (fragment.textContent ?? "").length + fragment.querySelectorAll("br").length;
 }
 
+/** The text position under a point on screen. */
+function caretAt(x: number, y: number): [Node, number] | null {
+  const position = (document as Document & { caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null }).caretPositionFromPoint?.(x, y);
+  if (position) return [position.offsetNode, position.offset];
+  const range = document.caretRangeFromPoint?.(x, y);
+  return range ? [range.startContainer, range.startOffset] : null;
+}
+
+/** The paragraph (what lies between the hard line breaks, not the lines the layout wrapped) around a point in the editor. */
+function paragraphAround(root: HTMLElement, node: Node, offset: number): Range {
+  const range = document.createRange();
+  range.selectNodeContents(root);
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  for (let found = walker.nextNode(); found; found = walker.nextNode()) {
+    if (!(found instanceof HTMLBRElement) || found.hasAttribute("data-soft")) continue;
+    const at = document.createRange();
+    at.selectNode(found);
+    // A break before the point starts the paragraph, the first one after it ends it.
+    if (at.comparePoint(node, offset) === 1) range.setStartAfter(found);
+    else {
+      range.setEndBefore(found);
+      break;
+    }
+  }
+  return range;
+}
+
 /** The point ``index`` characters into the editor. */
 function pointAt(root: HTMLElement, index: number): [Node, number] {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
@@ -304,6 +331,7 @@ export function RichTextField({
       // without their text stroke (the border), so flagged words lost theirs.
       spellCheck={overlay ? false : undefined}
       autoCorrect={overlay ? "off" : undefined}
+      data-canvas-editor={overlay ? "" : undefined}
       className={
         overlay
           ? cn("relative overflow-hidden whitespace-pre-wrap break-words outline-none", overlay.vertical ? "h-full" : "w-full")
@@ -311,6 +339,24 @@ export function RichTextField({
       }
       style={overlay ? { ...overlay.style, ...overlay.fillStyle } : undefined}
       onInput={syncUnderlay}
+      onMouseDown={(event) => {
+        // A double click picks a word (the browser's); three clicks a line as the layout wrapped it, four a paragraph, as in Photoshop.
+        const el = editor.current;
+        const selection = document.getSelection();
+        if (!overlay || !el || !selection || event.button !== 0 || event.detail < 3) return;
+        const at = caretAt(event.clientX, event.clientY);
+        if (!at) return;
+        event.preventDefault();
+        if (event.detail === 3) {
+          selection.setBaseAndExtent(at[0], at[1], at[0], at[1]);
+          const move = (selection as Selection & { modify?: (alter: string, direction: string, granularity: string) => void }).modify;
+          move?.call(selection, "move", "backward", "lineboundary");
+          move?.call(selection, "extend", "forward", "lineboundary");
+        } else {
+          selection.removeAllRanges();
+          selection.addRange(paragraphAround(el, at[0], at[1]));
+        }
+      }}
       onBlur={commit}
       onKeyUp={refresh}
       onKeyDown={(event) => {
@@ -320,6 +366,10 @@ export function RichTextField({
           event.stopPropagation();
           event.currentTarget.blur();
           onDone?.();
+        } else if (overlay && event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+          // A tab, which goes on to the next tab stop (every 4 ems; the renderer sets it the same way).
+          event.preventDefault();
+          document.execCommand("insertText", false, "\t");
         } else if (event.key === "Enter") {
           // A line break, not a <div> per line.
           event.preventDefault();

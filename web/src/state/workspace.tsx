@@ -31,12 +31,14 @@ export type ProjectFormatInit = MessageInitShape<typeof ProjectFormatSchema>;
 export type Theme = "light" | "dark" | "system";
 export type ViewMode = "source" | "cleanup" | "render";
 // Canvas tools, in tool-belt order, plus generative fill (Urakatsu's own).
-export const TOOLS = ["select", "text", "draw", "eraser", "color_picker", "remove", "decensor", "fill", "pan"] as const;
+export const TOOLS = ["select", "text", "draw", "eraser", "color_picker", "remove", "decensor", "fill", "pan", "rotate"] as const;
 export type Tool = (typeof TOOLS)[number];
 // Keyboard shortcuts (src/shortcuts.ts has the format: "v", "arrowleft", "mod+shift+z").
 export const NUDGES = ["nudge_left", "nudge_right", "nudge_up", "nudge_down"] as const;
 export const BRUSH_SIZES = ["brush_smaller", "brush_larger"] as const;
-export type ShortcutAction = Tool | "fit" | "undo" | "redo" | (typeof NUDGES)[number] | (typeof BRUSH_SIZES)[number];
+// Photoshop's type keys: the size a step up or down, the alignment, and Alt with an arrow for leading and tracking.
+export const TYPE_KEYS = ["bigger_type", "smaller_type", "align_start", "align_center", "align_end", "tighter_leading", "looser_leading", "tighter_tracking", "looser_tracking"] as const;
+export type ShortcutAction = Tool | "fit" | "undo" | "redo" | (typeof NUDGES)[number] | (typeof BRUSH_SIZES)[number] | (typeof TYPE_KEYS)[number];
 export const DEFAULT_SHORTCUTS: Record<ShortcutAction, string> = {
   select: "v",
   text: "t",
@@ -47,6 +49,7 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutAction, string> = {
   decensor: "u",
   fill: "g",
   pan: "h",
+  rotate: "r",
   fit: "0",
   undo: "mod+z",
   redo: "mod+shift+z",
@@ -57,6 +60,15 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutAction, string> = {
   // Photoshop's keys.
   brush_smaller: "[",
   brush_larger: "]",
+  bigger_type: "mod+shift+>",
+  smaller_type: "mod+shift+<",
+  align_start: "mod+shift+l",
+  align_center: "mod+shift+c",
+  align_end: "mod+shift+r",
+  tighter_leading: "alt+arrowup",
+  looser_leading: "alt+arrowdown",
+  tighter_tracking: "alt+arrowleft",
+  looser_tracking: "alt+arrowright",
 };
 export const MIN_BRUSH = 1;
 export interface Brush {
@@ -254,7 +266,8 @@ export interface Actions {
    * a run of its own when no job is running. */
   runNext(pageId: string, stages: StageName[], force: boolean): Promise<void>;
   updateBlock(layerId: string, patch: BlockPatch): Promise<void>;
-  createBlock(bounds: { x: number; y: number; width: number; height: number }): Promise<void>;
+  /** Adds a text block and selects it; its layer id. */
+  createBlock(bounds: { x: number; y: number; width: number; height: number }): Promise<string | undefined>;
   deleteBlock(layerId: string): Promise<void>;
   saveConfig(config: Config): Promise<void>;
   dismissError(): void;
@@ -947,15 +960,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     async (bounds: { x: number; y: number; width: number; height: number }) => {
       const project = state.project;
       const pageId = state.pageId;
-      if (!project || !pageId) return;
+      if (!project || !pageId) return undefined;
       try {
         const before = new Set(project.pages.find((p) => p.id === pageId)?.blocks.map((b) => b.layerId));
         const page = await client.createTextBlock({ projectId: project.id, pageId, bounds });
         replacePage(page);
         const created = page.blocks.find((b) => !before.has(b.layerId));
         setState((s) => ({ ...s, blockId: created?.layerId, tool: "select" }));
+        return created?.layerId;
       } catch (error) {
         fail(error);
+        return undefined;
       }
     },
     [state.project, state.pageId, replacePage, fail],

@@ -674,7 +674,7 @@ def test_comic_auto_size_uses_tall_balloon_capacity(font: Font):
 # ---- rich text (not in Koharu) ------------------------------------------------------------------
 
 
-def _rich_descriptor(text, styles, writing_mode=WritingMode.HORIZONTAL):
+def _rich_descriptor(text, styles, writing_mode=WritingMode.HORIZONTAL, **overrides):
     from urakatsu.renderer.text_renderer import TextNodeDescriptor
 
     return TextNodeDescriptor(
@@ -695,13 +695,54 @@ def _rich_descriptor(text, styles, writing_mode=WritingMode.HORIZONTAL):
         writing_mode=writing_mode,
         foreground_color=(0, 0, 0, 255),
         stroke=None,
-        line_height=1.2,
+        **{"line_height": 1.2, **overrides},
         letter_spacing=0.0,
         word_spacing=0.0,
         text_inset=(4.0, 4.0, 4.0, 4.0),
         point_text=True,
         styles=styles,
     )
+
+
+def _glyph_xs(node):
+    from urakatsu.renderer.text_renderer import GlyphRun
+
+    return [x for run in node.scene.runs if isinstance(run, GlyphRun) for _, x, _ in run.glyphs]
+
+
+def test_tracking_spaces_each_character_in_thousandths_of_an_em():
+    from urakatsu.renderer.text_renderer import TextRenderer
+
+    fonts = Fonts()
+    plain = TextRenderer().render_descriptor(_rich_descriptor("Dogo", []), fonts)
+    tracked = TextRenderer().render_descriptor(_rich_descriptor("Dogo", [], tracking=250.0), fonts)
+    # Three gaps between four letters, each a quarter of the 32-pixel em.
+    assert tracked.metadata.rendered_bounds.width - plain.metadata.rendered_bounds.width == pytest.approx(3 * 8.0, abs=0.6)
+    tight = TextRenderer().render_descriptor(_rich_descriptor("Dogo", [], tracking=-100.0), fonts)
+    assert tight.metadata.rendered_bounds.width < plain.metadata.rendered_bounds.width
+
+
+def test_leading_scales_the_line_pitch():
+    from urakatsu.renderer.text_renderer import TextRenderer
+
+    fonts = Fonts()
+    base = TextRenderer().render_descriptor(_rich_descriptor("a\nb", []), fonts)
+    loose = TextRenderer().render_descriptor(_rich_descriptor("a\nb", [], line_height=2.0), fonts)
+    assert loose.metadata.rendered_bounds.height > base.metadata.rendered_bounds.height + 20.0
+
+
+def test_a_tab_goes_to_the_next_stop_every_four_ems():
+    from urakatsu.renderer.text_renderer import TextRenderer
+
+    fonts = Fonts()
+    # 32-pixel text stops every 128 pixels from the line's start: "ab" stands short of the first, "c" is at it.
+    tabbed = TextRenderer().render_descriptor(_rich_descriptor("ab\tc", []), fonts)
+    xs = sorted(_glyph_xs(tabbed))
+    assert xs[-1] - xs[0] == pytest.approx(128.0, abs=1.0)
+    # Past the first stop, the next one.
+    far = TextRenderer().render_descriptor(_rich_descriptor("abcdefghij\tk", []), fonts)
+    xs = sorted(_glyph_xs(far))
+    assert (xs[-1] - xs[0]) % 128.0 == pytest.approx(0.0, abs=1.0)
 
 
 def test_rich_text_runs_get_their_own_face_colour_and_bars():

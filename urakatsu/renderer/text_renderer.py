@@ -146,6 +146,8 @@ class TextNodeDescriptor:
     drop_shadow: Optional[DropShadowSpec] = None
     outer_glow: Optional[OuterGlowSpec] = None
     fx_scale_reference_em: Optional[float] = None
+    # Space after each character, in thousandths of an em of its size (Photoshop's tracking).
+    tracking: float = 0.0
 
 
 @dataclass
@@ -364,6 +366,7 @@ class TextRenderer:
             .with_alignment(descriptor.alignment)
             .with_line_height(descriptor.line_height)
             .with_spacing(descriptor.letter_spacing, descriptor.word_spacing)
+            .with_tracking(descriptor.tracking)
             .with_cjk_punctuation_layout(
                 is_chinese_or_japanese_text(descriptor.text)
                 or (descriptor.language is not None and _is_chinese_or_japanese_language(descriptor.language))

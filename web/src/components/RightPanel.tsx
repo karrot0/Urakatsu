@@ -35,6 +35,7 @@ import { COMMON_STYLES, STYLES as LETTERING_STYLES, blockFace, styleLabel, useSt
 import { FontPicker, useDefaultFont } from "./FontPicker";
 import { GradientField } from "./GradientField";
 import { RichTextField } from "./RichTextField";
+import { DEFAULT_TYPOGRAPHY, MAX_LEADING, MAX_TRACKING, MIN_LEADING, MIN_TRACKING, TRACKING_STEP, typographyFields } from "../typography";
 import { Badge } from "./ui";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { TitleBarInset } from "./WindowControls";
@@ -90,15 +91,6 @@ export function RightPanel() {
 
 // ---- type ------------------------------------------------------------------------------------
 
-const DEFAULT_TYPOGRAPHY = {
-  $typeName: "urakatsu.v1.Typography",
-  preferredFont: "",
-  fontStyle: "",
-  autoFit: true,
-  alignment: "",
-  writingMode: "",
-} as Typography;
-
 const WEIGHTS: Option[] = [100, 200, 300, 400, 500, 600, 700, 800, 900].map((w) => ({ value: String(w), label: String(w) }));
 const STYLES: Option[] = [
   { value: "normal", label: "Regular" },
@@ -124,8 +116,7 @@ function TypeInspector() {
   // (a vertical writing mode for vertical Japanese) never becomes the user's choice by accident.
   const apply = (patch: Partial<Typography>) => {
     if (!block) return;
-    const typographyFields = Object.keys(patch).map((key) => key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`));
-    void ws.updateBlock(block.layerId, { typography: { ...typography, ...patch } as Typography, typographyFields });
+    void ws.updateBlock(block.layerId, { typography: { ...typography, ...patch } as Typography, typographyFields: typographyFields(patch) });
   };
   const defaultFont = useDefaultFont();
   // The block's lettering style: the one chosen for it, else the one matched from the original.
@@ -233,6 +224,34 @@ function TypeInspector() {
             value={writingMode || "auto"}
             options={DIRECTIONS}
             onChange={(mode) => apply({ writingMode: mode === "auto" ? "" : mode })}
+          />
+        </InspectorField>
+      </div>
+      <div className="grid min-w-0 grid-cols-2 gap-1">
+        <InspectorField label="Leading">
+          <NumberField
+            label="Leading"
+            stepper={false}
+            disabled={disabled}
+            value={typography.lineHeight ? Math.round(typography.lineHeight * 100) : null}
+            placeholder="Auto"
+            min={MIN_LEADING * 100}
+            max={MAX_LEADING * 100}
+            step={5}
+            onCommit={(percent) => apply({ lineHeight: percent === null ? undefined : percent / 100 })}
+            suffix={<span className="grid w-6 flex-none place-items-center text-fg-3 shadow-[inset_1px_0_0_var(--border)]">%</span>}
+          />
+        </InspectorField>
+        <InspectorField label="Tracking">
+          <NumberField
+            label="Tracking"
+            stepper={false}
+            disabled={disabled}
+            value={typography.tracking ?? 0}
+            min={MIN_TRACKING}
+            max={MAX_TRACKING}
+            step={TRACKING_STEP / 2}
+            onCommit={(tracking) => apply({ tracking: tracking ? tracking : undefined })}
           />
         </InspectorField>
       </div>

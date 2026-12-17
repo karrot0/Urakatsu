@@ -47,6 +47,8 @@ LINE_BREAK_HYPHEN_PENALTY = 2_000.0
 LINE_BREAK_OVERFLOW_MULTIPLIER = 10_000.0
 COMIC_LINE_OVERFLOW_PENALTY = 1_000_000.0
 COMIC_MAX_LINES = 64
+# How far apart the default tab stops stand along a line, in ems of the tab's size, from where the line starts.
+TAB_STOP_EM = 4.0
 
 
 class HyphenationPolicy(Enum):
@@ -205,6 +207,8 @@ class TextLayout:
         self.line_height: Optional[float] = None
         self.letter_spacing: float = 0.0
         self.word_spacing: float = 0.0
+        # In thousandths of an em of the size each character is set at, so it follows the fit.
+        self.tracking: float = 0.0
         self.cjk_punctuation_layout: bool = False
         # Rich text: each character's face key (bold, italic, family) with a face list per key, and its size
         # relative to the layout's.
@@ -275,6 +279,10 @@ class TextLayout:
     def with_spacing(self, letter: float, word: float) -> "TextLayout":
         self.letter_spacing = letter
         self.word_spacing = word
+        return self
+
+    def with_tracking(self, thousandths: float) -> "TextLayout":
+        self.tracking = thousandths
         return self
 
     def with_cjk_punctuation_layout(self, enabled: bool) -> "TextLayout":
@@ -493,9 +501,11 @@ class TextLayout:
                             else None
                         )
                         shaping_text = normalized_punctuation[0] if normalized_punctuation else run_text
+                        # A tab is shaped as a space (a font has no glyph for it) and given its width by its stop.
+                        shaping_text = shaping_text.replace("\t", " ")
                         script_runs = shape_script_runs(shaper, shaping_text, self.fonts_at(piece_start), run_options)
                         for shaped in script_runs:
-                            self.apply_spacing(shaping_text, shaped)
+                            self.apply_spacing(shaping_text, shaped, piece_size)
                             if self.writing_mode.is_vertical() and self.center_vertical_punctuation:
                                 self.center_vertical_punctuation_glyphs(piece_size, shaping_text, shaped.glyphs)
                             if self.cjk_punctuation_layout:
@@ -611,6 +621,8 @@ class TextLayout:
                     lines,
                     line_profiles,
                 )
+
+        self.apply_tab_stops(text, font_size, lines)
 
         # BASELINES (layout.rs: per-line baseline from line index and metrics; vertical X absolute).
         line_count = len(lines)
@@ -1006,14 +1018,38 @@ class TextLayout:
         shaped.x_advance = sum(glyph.x_advance for glyph in glyphs)
         shaped.y_advance = sum(glyph.y_advance for glyph in glyphs)
 
-    def apply_spacing(self, text: str, shaped: ShapedRun) -> None:
-        """``apply_spacing``: letter spacing on every glyph, word spacing on whitespace."""
-        if self.letter_spacing == 0.0 and self.word_spacing == 0.0:
+    def apply_tab_stops(self, text: str, font_size: float, lines: Sequence[LayoutLine]) -> None:
+        """A tab takes the pen on to the next tab stop, every ``TAB_STOP_EM`` ems of its size from where
+        the line starts, along a column as along a line, and draws nothing."""
+        if "\t" not in text:
+            return
+        vertical = self.writing_mode.is_vertical()
+        for line in lines:
+            pen = 0.0
+            for glyph in line.glyphs:
+                advance = glyph.y_advance if vertical else glyph.x_advance
+                if 0 <= glyph.cluster < len(text) and text[glyph.cluster] == "\t":
+                    every = TAB_STOP_EM * font_size * glyph.scale
+                    if every > 0.0:
+                        to = (math.floor(pen / every + 1e-9) + 1) * every
+                        advance = math.copysign(to - pen, -1.0 if vertical else 1.0)
+                        if vertical:
+                            glyph.y_advance = advance
+                        else:
+                            glyph.x_advance = advance
+                pen += abs(advance)
+            line.advance = pen
+
+    def apply_spacing(self, text: str, shaped: ShapedRun, font_size: float = 0.0) -> None:
+        """``apply_spacing``: letter spacing on every glyph, word spacing on whitespace. Tracking is
+        letter spacing in thousandths of an em of ``font_size``, after each character as Photoshop's is."""
+        letter = self.letter_spacing + self.tracking * font_size / 1000.0
+        if letter == 0.0 and self.word_spacing == 0.0:
             return
         for glyph in shaped.glyphs:
             cluster = glyph.cluster
             character = text[cluster] if 0 <= cluster < len(text) else None
-            extra = self.letter_spacing + (
+            extra = letter + (
                 self.word_spacing if character is not None and character.isspace() else 0.0
             )
             if self.writing_mode.is_vertical():

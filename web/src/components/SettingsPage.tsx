@@ -11,7 +11,7 @@ import { formatDate, formatTimestamp } from "../format";
 
 import type { Config, ProviderInfo, TranslationModel } from "../gen/urakatsu/v1/urakatsu_pb";
 import { format as formatShortcut, fromEvent as shortcutFromEvent, MOD_NAME } from "../shortcuts";
-import { BRUSH_SIZES, DEFAULT_SHORTCUTS, NUDGES, TOOLS, useWorkspace, type ShortcutAction, type StageName, type Theme } from "../state/workspace";
+import { BRUSH_SIZES, DEFAULT_SHORTCUTS, NUDGES, TOOLS, TYPE_KEYS, useWorkspace, type ShortcutAction, type StageName, type Theme } from "../state/workspace";
 import { ModelsFolder, StorageBar, StorageBreakdown, useModelsStorage } from "./ModelsStorage";
 import { NumberField, Select, Switch, type Option } from "./primitives";
 import { FontPicker } from "./FontPicker";
@@ -1407,6 +1407,15 @@ const ACTION_LABELS: Partial<Record<ShortcutAction, string>> = {
   nudge_down: "Move down",
   brush_smaller: "Smaller brush",
   brush_larger: "Larger brush",
+  bigger_type: "Larger text",
+  smaller_type: "Smaller text",
+  align_start: "Align left (top in a column)",
+  align_center: "Align center (middle in a column)",
+  align_end: "Align right (bottom in a column)",
+  tighter_leading: "Tighter leading",
+  looser_leading: "Looser leading",
+  tighter_tracking: "Tighter tracking",
+  looser_tracking: "Looser tracking",
 };
 
 const shortcutLabel = (action: ShortcutAction) => ACTION_LABELS[action] ?? TOOL_INFO[action as keyof typeof TOOL_INFO].label;
@@ -1426,6 +1435,7 @@ const SHORTCUT_GROUPS: { title: string; description?: string; actions: readonly 
   { title: "Editing", actions: ["undo", "redo"] },
   { title: "Tools", actions: [...TOOLS, "fit"] },
   { title: "Brush", description: "Size steps by about a tenth, with the brush, eraser or remove tool.", actions: BRUSH_SIZES },
+  { title: "Text", description: "For the selected text block, also while you type into it on the canvas. Size steps by 1, leading by 2 pixels, tracking by 20.", actions: TYPE_KEYS },
   { title: "Move selected block", description: "Hold Shift to move 10 pixels. With no block selected, these keys scroll the canvas.", actions: NUDGES },
 ];
 
@@ -1435,6 +1445,12 @@ const REFERENCE: [string, string][] = [
   [`${MOD_NAME} + scroll wheel, or pinch`, "Zoom at the pointer"],
   ["Alt + scroll wheel", "Brush size, with a brush tool"],
   ["Space + drag", "Pan the canvas"],
+  ["R, then drag around the page", "Rotate the view (Shift snaps to 15°; Esc or a double click resets it)"],
+  ["Shift + drag a block", "Keep the move along an axis or a diagonal"],
+  ["Alt + drag a block", "Copy the block where it is dropped"],
+  [`${MOD_NAME} + drag text being typed, or drag just outside it`, "Move the text"],
+  ["Triple-click, four clicks, in text being typed", "Select a line, a paragraph"],
+  ["Tab, in text being typed", "A tab, going on to the next tab stop every 4 ems"],
   ["Delete or Backspace", "Delete the selected block"],
   ["Esc", "Clear the selection"],
   ["1, 2, 3", "Source, Layers and Rendered views"],

@@ -1226,9 +1226,13 @@ def _typography(data: dict[str, Any], current: Optional[c.Typography]) -> c.Typo
     if current is not None and not isinstance(current.origin, c.UserOrigin) and "writing_mode" not in data:
         base["writing_mode"] = None
     value = dict(base)
-    for key in ("preferred_font", "font_weight", "size", "stroke_width"):
+    for key in ("preferred_font", "font_weight", "size", "stroke_width", "tracking", "line_height"):
         if key in data:
             value[key] = data[key]
+    if value.get("line_height") is not None and not 0.1 <= value["line_height"] <= 10.0:
+        raise ValueError("leading is a multiple of the size between 0.1 and 10")
+    if value.get("tracking") is not None and not -1000.0 <= value["tracking"] <= 10000.0:
+        raise ValueError("tracking is between -1000 and 10000 thousandths of an em")
     if "auto_fit" in data:
         value["auto_fit"] = bool(data["auto_fit"])
     if "style" in data:

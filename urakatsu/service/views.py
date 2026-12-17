@@ -50,6 +50,8 @@ class TypographyView(BaseModel):
     stroke_width: Optional[float] = None
     alignment: Optional[str] = None
     writing_mode: Optional[str] = None
+    tracking: Optional[float] = None  # thousandths of an em after each character
+    line_height: Optional[float] = None  # leading, a multiple of the size; unset is automatic (1.2)
     fill_gradient: Optional[GradientView] = None
     stroke_gradient: Optional[GradientView] = None
     authored: bool = False  # the user set this style; a pipeline-made one only hints its writing mode
@@ -194,6 +196,8 @@ def typography_view(value: Optional[c.Typography]) -> Optional[TypographyView]:
         stroke_gradient=gradient_view(value.stroke_gradient),
         alignment=value.alignment.value if value.alignment else None,
         writing_mode=value.writing_mode.value if value.writing_mode else None,
+        tracking=value.tracking,
+        line_height=value.line_height,
         authored=isinstance(value.origin, c.UserOrigin),
     )
 

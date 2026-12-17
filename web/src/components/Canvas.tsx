@@ -29,13 +29,14 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { catalog, type InstalledModel } from "../api/catalog";
 import { assetHref, assetUrl, assetVersion } from "../api/client";
 import { PAGE_ACCEPT } from "../api/imports";
-import type { Page, RasterLayer, TextBlock } from "../gen/urakatsu/v1/urakatsu_pb";
+import type { Page, RasterLayer, TextBlock, Typography } from "../gen/urakatsu/v1/urakatsu_pb";
 import { matches } from "../shortcuts";
-import { BRUSH_SIZES, DEFAULT_SHORTCUTS, MIN_BRUSH, NUDGES, TOOLS, chapterOf, currentPage, selectedPages, useWorkspace, type FillShape, type ShortcutAction, type Tool } from "../state/workspace";
+import { BRUSH_SIZES, DEFAULT_SHORTCUTS, MIN_BRUSH, NUDGES, TOOLS, TYPE_KEYS, chapterOf, currentBlock, currentPage, selectedPages, useWorkspace, type FillShape, type ShortcutAction, type Tool } from "../state/workspace";
 import { Slider } from "./primitives";
 import { useFontFaces } from "../fontFaces";
 import { blockFace, useStyles } from "../lettering";
 import { cssGradient } from "../richText";
+import { AUTO_LEADING, DEFAULT_TYPOGRAPHY, LEADING_STEP_PX, MAX_LEADING, MAX_SIZE, MAX_TRACKING, MIN_LEADING, MIN_SIZE, MIN_TRACKING, TRACKING_STEP, clampTo, typographyFields } from "../typography";
 import { useDefaultFont } from "./FontPicker";
 import { RichTextField } from "./RichTextField";
 import { ToolBelt, isBrushTool, maxBrush } from "./ToolBelt";
@@ -43,13 +44,15 @@ import { ToolBelt, isBrushTool, maxBrush } from "./ToolBelt";
 type Pt = { x: number; y: number };
 type Rect = { x: number; y: number; width: number; height: number };
 type Gesture =
-  | { kind: "move"; id: string; start: Pt; origin: Pt[]; points: Pt[] }
+  | { kind: "move"; id: string; start: Pt; origin: Pt[]; points: Pt[]; copy?: boolean }
   | { kind: "transform"; id: string; mode: "resize" | "rotate"; handle: number; box: OBox; origin: Pt[]; start: Pt; points: Pt[]; readout: string }
   | { kind: "text"; start: Pt; rect: Rect }
   | { kind: "pan"; client: Pt; scroll: Pt }
   | { kind: "stroke"; tool: "draw" | "eraser" | "remove" | "decensor"; target: HTMLCanvasElement; layer?: RasterLayer }
   | { kind: "select"; shape: FillShape; start: Pt; points: Pt[] }
-  | { kind: "compare"; bounds: Rect };
+  | { kind: "compare"; bounds: Rect }
+  // Rotate View: the view turns as the pointer goes round the page; `from` is the pointer's angle at the press, `base` the view's.
+  | { kind: "turn"; center: Pt; from: number; base: number };
 type Selection = { pageId: string; points: Pt[] };
 type Comparison = { selection: Selection; bounds: Rect; url: string; ready: boolean; position: number };
 
@@ -74,6 +77,9 @@ const HANDLE_SHAPE =
   "pointer-events-none fill-white [stroke:var(--overlay-block)] [stroke-width:1] [vector-effect:non-scaling-stroke] [filter:drop-shadow(0_1px_1.5px_rgb(0_0_0/0.35))] transition-[fill] duration-[20ms] ease-in group-hover/handle:fill-[var(--overlay-block)]";
 const MIN_FRAME = 4; // page pixels
 const ROTATE_SNAP = Math.PI / 12; // 15 degrees, with Shift
+// Text being typed is moved by a drag from this far outside its box (screen pixels), or with Ctrl held.
+const TYPE_MOVE_RING = 10;
+const TAB_STOP_EM = 4;
 
 type OBox = { cx: number; cy: number; w: number; h: number; angle: number };
 
@@ -151,6 +157,31 @@ function resizeBox(box: OBox, handle: number, pointer: Pt, shift: boolean, alt: 
 }
 
 /** Maps points from one box onto another: a stretch in the box's axes, then the new placement. */
+/**
+ * `by` along the nearest axis or diagonal, as Photoshop's moves keep to 45 degree steps with Shift: an axis within
+ * 22.5 degrees of it, a diagonal otherwise, half its two sides along each.
+ */
+function stepped(by: Pt): Pt {
+  const across = Math.abs(by.x);
+  const down = Math.abs(by.y);
+  const tan = Math.tan(Math.PI / 8);
+  if (down <= across * tan) return { x: by.x, y: 0 };
+  if (across <= down * tan) return { x: 0, y: by.y };
+  const along = (across + down) / 2;
+  return { x: Math.sign(by.x) * along, y: Math.sign(by.y) * along };
+}
+
+/** Whether `p` is inside the polygon (even-odd). */
+function insidePolygon(p: Pt, polygon: Pt[]): boolean {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const a = polygon[i];
+    const b = polygon[j];
+    if (a.y > p.y !== b.y > p.y && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x) inside = !inside;
+  }
+  return inside;
+}
+
 function mapPoints(points: Pt[], from: OBox, to: OBox): Pt[] {
   return points.map((p) => {
     const local = toLocal(p, from);
@@ -400,6 +431,14 @@ export function Canvas() {
   const [editing, setEditing] = useState<string | null>(null);
   const editCreated = useRef(false);
   const lastPress = useRef<{ id: string; at: number } | null>(null);
+  // Rotate View: how far the view is turned (radians, clockwise), as Photoshop's Rotate View tool turns it.
+  const [turn, setTurn] = useState(0);
+  const turnRef = useRef(0);
+  turnRef.current = turn;
+  const lastTurnPress = useRef(0);
+  const content = useRef<HTMLDivElement>(null);
+  // The on-canvas editor moves with a drag of the text being typed, before the saved frame arrives.
+  const editorLayer = useRef<HTMLDivElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const svg = useRef<SVGSVGElement>(null);
   const baseImage = useRef<HTMLImageElement>(null);
@@ -500,7 +539,7 @@ export function Canvas() {
     if (editing && !editingBlock) setEditing(null);
   }, [editing, editingBlock]);
 
-  const movingId = gesture?.kind === "move" || gesture?.kind === "transform" ? gesture.id : nudge?.id;
+  const movingId = (gesture?.kind === "move" && !gesture.copy) || gesture?.kind === "transform" ? gesture.id : nudge?.id;
   const movingRef = useRef(movingId);
   movingRef.current = movingId;
   const liftId = ws.view === "render" && !missing ? ws.blockId : undefined;
@@ -540,7 +579,8 @@ export function Canvas() {
   const shownBox = pose?.box;
   // Its text moves and turns with it, laid out as it is shown; a resize reflows the text, so that waits for the render.
   const rigid = lift && pose && pose.quad === lift.quad && Math.abs(pose.box.w - lift.box.w) < 0.5 && Math.abs(pose.box.h - lift.box.h) < 0.5;
-  const lifted = rigid && ws.view === "render" && !missing ? lift : null;
+  // Not while its text is being typed (the editor shows it), nor for a copy, which leaves the original be.
+  const lifted = rigid && ws.view === "render" && !missing && movingId !== editing ? lift : null;
   const liftTransform = (): string => {
     if (!lifted || !shownBox) return "none";
     const drag = gesture?.kind === "move" ? dragDelta.current : { x: 0, y: 0 };
@@ -605,7 +645,7 @@ export function Canvas() {
       if (fitted.current && fitRef.current()) return;
       const area = svg.current?.getBoundingClientRect();
       const box = el.getBoundingClientRect();
-      if (shown.width && area?.width && !center.current) {
+      if (shown.width && area?.width && !center.current && !turnRef.current) {
         const scale = svg.current!.viewBox.baseVal.width / area.width;
         anchor.current = {
           point: { x: (box.left + shown.width / 2 - area.left) * scale, y: (box.top + shown.height / 2 - area.top) * scale },
@@ -727,9 +767,17 @@ export function Canvas() {
 
   const toImage = useCallback(
     (event: { clientX: number; clientY: number }): Pt => {
-      const bounds = svg.current?.getBoundingClientRect();
-      if (!bounds) return { x: 0, y: 0 };
-      return { x: (event.clientX - bounds.left) / zoom, y: (event.clientY - bounds.top) / zoom };
+      const el = svg.current;
+      const bounds = el?.getBoundingClientRect();
+      if (!el || !bounds) return { x: 0, y: 0 };
+      const angle = turnRef.current;
+      if (!angle) return { x: (event.clientX - bounds.left) / zoom, y: (event.clientY - bounds.top) / zoom };
+      // A turned view: the page's bounding box is centered where the page is, so the pointer's offset from that, turned back, is its offset on the page.
+      const dx = event.clientX - (bounds.left + bounds.width / 2);
+      const dy = event.clientY - (bounds.top + bounds.height / 2);
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      return { x: (dx * cos + dy * sin + (el.viewBox.baseVal.width * zoom) / 2) / zoom, y: (-dx * sin + dy * cos + (el.viewBox.baseVal.height * zoom) / 2) / zoom };
     },
     [zoom],
   );
@@ -848,7 +896,9 @@ export function Canvas() {
         setEditing(ws.blockId);
       }
       if (event.key === "Escape") {
-        if (selection) setSelection(null);
+        // With Rotate View, as with Photoshop's Reset View, Esc turns the view upright again.
+        if (ws.tool === "rotate" && turnRef.current) setTurn(0);
+        else if (selection) setSelection(null);
         else {
           ws.selectBlock(undefined);
           ws.selectRaster(undefined);
@@ -1184,7 +1234,30 @@ export function Canvas() {
       ws.selectBlock(undefined);
       return;
     }
+    if (ws.tool === "rotate") {
+      // A double press sets the view upright, as a double click on Photoshop's Rotate View does.
+      const now = performance.now();
+      if (now - lastTurnPress.current < DOUBLE_PRESS_MS) {
+        lastTurnPress.current = 0;
+        setTurn(0);
+        return;
+      }
+      lastTurnPress.current = now;
+      const bounds = content.current?.getBoundingClientRect();
+      if (!bounds) return;
+      const center = { x: bounds.left + bounds.width / 2, y: bounds.top + bounds.height / 2 };
+      event.currentTarget.setPointerCapture(event.pointerId);
+      setGesture({ kind: "turn", center, from: Math.atan2(event.clientY - center.y, event.clientX - center.x), base: turnRef.current });
+      return;
+    }
     if (ws.tool === "text") {
+      // A press on a text types into it where it was pressed, as Photoshop's Type tool does; Shift starts a new one over it.
+      const over = event.shiftKey ? undefined : [...page.blocks].reverse().find((block) => block.frame.length >= 3 && insidePolygon(point, block.frame));
+      if (over) {
+        ws.selectBlock(over.layerId);
+        setEditing(over.layerId);
+        return;
+      }
       event.currentTarget.setPointerCapture(event.pointerId);
       setGesture({ kind: "text", start: point, rect: { ...point, width: 0, height: 0 } });
       return;
@@ -1253,7 +1326,9 @@ export function Canvas() {
     lastPress.current = { id: block.layerId, at: now };
     if (previous && previous.id === block.layerId && now - previous.at < DOUBLE_PRESS_MS) {
       lastPress.current = null;
+      // The Type tool types into it, as a double click with Photoshop's Move tool picks it.
       ws.selectBlock(block.layerId);
+      ws.setTool("text");
       setEditing(block.layerId);
       return;
     }
@@ -1261,7 +1336,36 @@ export function Canvas() {
     svg.current?.setPointerCapture(event.pointerId);
     const origin = block.frame.map((p) => ({ x: p.x, y: p.y }));
     dragDelta.current = { x: 0, y: 0 };
+    // With Alt held at the press the drag carries a copy, as Photoshop's Move tool does; the block stays.
+    setGesture({ kind: "move", id: block.layerId, start: toImage(event), origin, points: origin, copy: event.altKey || undefined });
+  };
+
+  // Text being typed moves with a drag from just outside it, or with Ctrl held (the editor's own press is the caret's).
+  const startTypeMove = (event: ReactPointerEvent, block: TextBlock) => {
+    if (event.button !== 0 || block.frame.length < 3) return;
+    event.preventDefault();
+    event.stopPropagation();
+    svg.current?.setPointerCapture(event.pointerId);
+    const origin = block.frame.map((p) => ({ x: p.x, y: p.y }));
+    dragDelta.current = { x: 0, y: 0 };
     setGesture({ kind: "move", id: block.layerId, start: toImage(event), origin, points: origin });
+  };
+
+  // A copy of a block at `frame`: its text, formatting and style, in a block of its own.
+  const copyBlock = async (block: TextBlock, frame: Pt[]) => {
+    const id = await ws.createBlock(boundsOf(frame));
+    if (!id) return;
+    const style = block.typography;
+    const keys = ["preferredFont", "fontWeight", "fontStyle", "size", "autoFit", "color", "strokeColor", "strokeWidth", "alignment", "style", "fillGradient", "strokeGradient", "tracking", "lineHeight"] as const;
+    // A writing mode the pipeline only guessed is not carried over (see the type bar).
+    const copied: Partial<Typography> = style ? { ...Object.fromEntries(keys.filter((key) => style[key] !== undefined).map((key) => [key, style[key]])), ...(style.authored ? { writingMode: style.writingMode } : {}) } : {};
+    await ws.updateBlock(id, {
+      translation: block.translation ?? undefined,
+      translationStyles: block.translationStyles,
+      typography: style ? ({ ...DEFAULT_TYPOGRAPHY, ...copied } as Typography) : undefined,
+      typographyFields: style ? typographyFields(copied) : undefined,
+      frame,
+    });
   };
 
   const startTransform = (event: ReactPointerEvent, block: TextBlock, mode: "resize" | "rotate", handle: number) => {
@@ -1321,14 +1425,22 @@ export function Canvas() {
         strokeTo(gesture.target, gesture.tool, strokeLast.current, next);
         strokeLast.current = next;
       }
+    } else if (gesture.kind === "turn") {
+      // About the page's center, by the pointer's sweep; Shift snaps the view to 15 degrees.
+      let angle = gesture.base + Math.atan2(event.clientY - gesture.center.y, event.clientX - gesture.center.x) - gesture.from;
+      if (event.shiftKey) angle = Math.round(angle / ROTATE_SNAP) * ROTATE_SNAP;
+      setTurn(Math.atan2(Math.sin(angle), Math.cos(angle)));
     } else if (gesture.kind === "move" && page) {
-      // Keep the whole block on the page, as the arrow keys do.
+      // Keep the whole block on the page, as the arrow keys do; Shift keeps the drag along an axis or a diagonal.
       const xs = gesture.origin.map((p) => p.x);
       const ys = gesture.origin.map((p) => p.y);
-      const dx = clamp(point.x - gesture.start.x, -Math.min(...xs), page.width - Math.max(...xs));
-      const dy = clamp(point.y - gesture.start.y, -Math.min(...ys), page.height - Math.max(...ys));
+      const by = { x: point.x - gesture.start.x, y: point.y - gesture.start.y };
+      const along = event.shiftKey ? stepped(by) : by;
+      const dx = clamp(along.x, -Math.min(...xs), page.width - Math.max(...xs));
+      const dy = clamp(along.y, -Math.min(...ys), page.height - Math.max(...ys));
       dragDelta.current = { x: dx, y: dy };
       if (dragLayer.current) dragLayer.current.style.transform = `translate(${dx * zoom}px, ${dy * zoom}px)`;
+      if (editorLayer.current) editorLayer.current.style.transform = `translate(${dx * zoom}px, ${dy * zoom}px)`;
       if (liftText.current && lifted) liftText.current.style.transform = liftTransform();
     } else if (gesture.kind === "transform") {
       const { box } = gesture;
@@ -1366,6 +1478,7 @@ export function Canvas() {
       pixels.drawing--;
       pixels.busy--;
     }
+    if (editorLayer.current) editorLayer.current.style.transform = "";
     setGesture(null);
   };
   const touchState = useRef({ cancelGesture, toImage, zoom });
@@ -1374,7 +1487,7 @@ export function Canvas() {
   const onPointerUp = () => {
     if (!gesture) return;
     setGesture(null);
-    if (gesture.kind === "pan" || gesture.kind === "compare") return;
+    if (gesture.kind === "pan" || gesture.kind === "compare" || gesture.kind === "turn") return;
     if (gesture.kind === "stroke") return void finishStroke(gesture);
     if (gesture.kind === "text") {
       if (gesture.rect.width > 6 && gesture.rect.height > 6) {
@@ -1391,7 +1504,13 @@ export function Canvas() {
     }
     if (gesture.kind === "move") {
       const { x: dx, y: dy } = dragDelta.current;
-      if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) saveFrame(gesture.id, gesture.origin, gesture.origin.map((p) => ({ x: p.x + dx, y: p.y + dy })));
+      // The editor's own drag shows through the saved frame (the nudge) from here on.
+      if (editorLayer.current) editorLayer.current.style.transform = "";
+      if (Math.abs(dx) <= 0.01 && Math.abs(dy) <= 0.01) return;
+      const moved = gesture.origin.map((p) => ({ x: p.x + dx, y: p.y + dy }));
+      const block = gesture.copy ? page?.blocks.find((b) => b.layerId === gesture.id) : undefined;
+      if (block) void copyBlock(block, moved);
+      else saveFrame(gesture.id, gesture.origin, moved);
       return;
     }
     const moved = gesture.points.some((p, i) => Math.abs(p.x - gesture.origin[i].x) > 0.01 || Math.abs(p.y - gesture.origin[i].y) > 0.01);
@@ -1402,7 +1521,29 @@ export function Canvas() {
   // The comparison shows between fills of the current selection, not while one runs.
   const comparing = comparison?.ready && comparison.selection === selection && !filling ? comparison : null;
   const liftAt = liftTransform();
-  const svgCursor = panning ? (gesture?.kind === "pan" ? "grabbing" : "grab") : brushCursor ? (osRing ?? "none") : ws.tool === "text" || ws.tool === "fill" ? "crosshair" : ws.tool === "color_picker" ? "copy" : "default";
+  const svgCursor = panning
+    ? gesture?.kind === "pan"
+      ? "grabbing"
+      : "grab"
+    : brushCursor
+      ? (osRing ?? "none")
+      : ws.tool === "rotate"
+        ? ROTATE_CURSOR
+        : gesture?.kind === "move" && gesture.copy
+          ? "copy"
+          : ws.tool === "text" || ws.tool === "fill"
+            ? "crosshair"
+            : ws.tool === "color_picker"
+              ? "copy"
+              : "default";
+  // The text being typed, where it is now: dragged, resized or just moved, before the saved frame arrives.
+  const editFrame = editingBlock
+    ? gesture?.kind === "transform" && gesture.id === editingBlock.layerId
+      ? gesture.points
+      : nudge?.id === editingBlock.layerId
+        ? nudge.points
+        : editingBlock.frame
+    : undefined;
 
   return (
     <div
@@ -1431,15 +1572,29 @@ export function Canvas() {
         </div>
       )}
       {page && <ToolBelt />}
+      {page && ws.project && <TypeKeys page={page} projectId={ws.project.id} />}
+      {page && turn !== 0 && (
+        <button
+          type="button"
+          className="absolute top-3 right-3 z-20 cursor-pointer rounded-pill bg-surface-over px-2.5 py-1 text-xs font-medium tabular-nums text-fg-2 shadow-floating transition-colors duration-[20ms] ease-in hover:text-fg focus-visible:shadow-focus focus-visible:outline-none"
+          onClick={() => setTurn(0)}
+          title="Set the view upright (Esc with Rotate View, or double-click it)"
+        >
+          View {degrees(turn)}° · Reset
+        </button>
+      )}
       {!page ? (
         <EmptyCanvas />
       ) : (
         <ScrollArea className="flex-1 bg-canvas" scrollbars="both" viewportRef={scroll}>
           <div
+            ref={content}
             className="relative"
             style={{
               width: columnWidth * zoom + 2 * padX,
               height: (strip?.height ?? page.height) * zoom + 2 * padY,
+              // Rotate View: the page turns about its middle, the scroll area stays as it is.
+              transform: turn ? `rotate(${turn}rad)` : undefined,
             }}
           >
             {strip && (
@@ -1602,7 +1757,8 @@ export function Canvas() {
                   page={page}
                   zoom={zoom}
                   gesture={gesture ?? (nudge ? { kind: "move", start: { x: 0, y: 0 }, ...nudge } : null)}
-                  dragging={gesture?.kind === "move" ? gesture.id : undefined}
+                  dragging={gesture?.kind === "move" && !gesture.copy ? gesture.id : undefined}
+                  editing={editing ?? undefined}
                   startMove={startMove}
                   startTransform={startTransform}
                   hoverBlock={hoverBlock}
@@ -1629,8 +1785,24 @@ export function Canvas() {
                   </svg>
                 </div>
               )}
-              {editingBlock && (
-                <CanvasTextEditor key={editingBlock.layerId} block={editingBlock} page={page} projectId={ws.project.id} zoom={zoom} onDone={() => setEditing(null)} />
+              {editingBlock && editFrame && (
+                <>
+                  {/* The editor sits in a layer of its own, which a drag of the text moves (see startTypeMove). */}
+                  <div ref={editorLayer} className="pointer-events-none absolute inset-0 will-change-transform">
+                    <CanvasTextEditor
+                      key={editingBlock.layerId}
+                      block={editingBlock}
+                      frame={editFrame}
+                      page={page}
+                      projectId={ws.project.id}
+                      zoom={zoom}
+                      onDone={() => setEditing(null)}
+                      onMove={(event) => startTypeMove(event, editingBlock)}
+                    />
+                  </div>
+                  {/* A box text's frame shows its handles while it is typed, which resize the box. */}
+                  {editingBlock.layoutKind !== "point" && gesture?.kind !== "move" && <TypeHandles block={editingBlock} frame={editFrame} page={page} zoom={zoom} startTransform={startTransform} />}
+                </>
               )}
               {selection && (!gesture || gesture.kind === "compare") && (
                 <FillPrompt
@@ -1891,7 +2063,25 @@ function fetchLift(projectId: string, pageId: string, layerId: string, version: 
  * the art without the rendered text, so it is the text itself being edited. Typing reflows in the browser
  * until it is saved and rendered again.
  */
-function CanvasTextEditor({ block, page, projectId, zoom, onDone }: { block: TextBlock; page: Page; projectId: string; zoom: number; onDone: () => void }) {
+function CanvasTextEditor({
+  block,
+  frame,
+  page,
+  projectId,
+  zoom,
+  onDone,
+  onMove,
+}: {
+  block: TextBlock;
+  /** Where the box is now, which may be ahead of the block's saved frame. */
+  frame: Pt[];
+  page: Page;
+  projectId: string;
+  zoom: number;
+  onDone: () => void;
+  /** A press just outside the box, or with Ctrl held, which moves the text. */
+  onMove: (event: ReactPointerEvent) => void;
+}) {
   const ws = useWorkspace();
   const defaultFont = useDefaultFont();
   const layouts = useTextLayout(projectId, page);
@@ -1902,7 +2092,7 @@ function CanvasTextEditor({ block, page, projectId, zoom, onDone }: { block: Tex
     const timer = window.setTimeout(() => setWaited(true), 800);
     return () => window.clearTimeout(timer);
   }, []);
-  const { box } = orientedBox(block.frame);
+  const { box } = orientedBox(frame);
   const typography = block.typography;
   const text = block.translation ?? "";
   const vertical = layout ? layout.writing_mode === "vertical-rl" : typography?.writingMode === "Vertical" || (!typography?.writingMode && block.ocrDirection === "Vertical" && CJK.test(text));
@@ -1933,7 +2123,7 @@ function CanvasTextEditor({ block, page, projectId, zoom, onDone }: { block: Tex
       .join(", ");
   return (
     <div
-      className="absolute z-20 rounded-[2px] shadow-[0_0_0_1.5px_var(--overlay-block)]"
+      className="pointer-events-auto absolute z-20 rounded-[2px] shadow-[0_0_0_1.5px_var(--overlay-block)]"
       style={{
         left,
         top,
@@ -1944,9 +2134,25 @@ function CanvasTextEditor({ block, page, projectId, zoom, onDone }: { block: Tex
         backgroundSize: `${page.width * zoom}px ${page.height * zoom}px`,
         backgroundPosition: `${-left}px ${-top}px`,
       }}
+      // With Ctrl held a press on the text moves it, instead of placing the caret.
+      onPointerDownCapture={(event) => {
+        if (event.ctrlKey || event.metaKey) onMove(event);
+      }}
+      onMouseDownCapture={(event) => {
+        if (event.ctrlKey || event.metaKey) event.preventDefault(); // the editor keeps its focus
+      }}
       onPointerDown={(event) => event.stopPropagation()}
       onDoubleClick={(event) => event.stopPropagation()}
     >
+      {/* Just outside the box a press moves the text, as it does with Photoshop's Type tool. */}
+      <div
+        className="absolute -z-10 cursor-move"
+        style={{ inset: -TYPE_MOVE_RING }}
+        onPointerDown={onMove}
+        onMouseDown={(event) => event.preventDefault()}
+        onDoubleClick={(event) => event.stopPropagation()}
+        aria-hidden
+      />
       <RichTextField
         label="Text on the canvas"
         text={text}
@@ -1962,7 +2168,10 @@ function CanvasTextEditor({ block, page, projectId, zoom, onDone }: { block: Tex
             padding: 4 * zoom,
             fontFamily: family ? `"${family}", var(--font), sans-serif` : undefined,
             fontSize: size,
-            lineHeight: 1.2,
+            lineHeight: typography?.lineHeight || AUTO_LEADING,
+            letterSpacing: typography?.tracking ? `${typography.tracking / 1000}em` : undefined,
+            // A tab goes on to the next stop, every 4 ems from where the line starts.
+            tabSize: `${TAB_STOP_EM}em`,
             fontWeight: typography?.fontWeight ?? face.weight ?? undefined,
             fontStyle: (typography?.fontStyle ? typography.fontStyle === "italic" : face.italic) ? "italic" : undefined,
             textAlign: align as CSSProperties["textAlign"],
@@ -1983,6 +2192,74 @@ function CanvasTextEditor({ block, page, projectId, zoom, onDone }: { block: Tex
       />
     </div>
   );
+}
+
+/**
+ * Photoshop's type keys for the selected text block: the size, the alignment, leading and tracking. They also
+ * work while the text is typed on the canvas, where the canvas's other shortcuts leave the keys to the editor;
+ * they set the whole block's style.
+ */
+function TypeKeys({ page, projectId }: { page: Page; projectId: string }) {
+  const ws = useWorkspace();
+  const layouts = useTextLayout(projectId, page);
+  const latest = useRef({ ws, layouts });
+  latest.current = { ws, layouts };
+  // What key repeat has set that the page has not caught up with.
+  const pending = useRef<{ id: string; patch: Partial<Typography> } | null>(null);
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const { ws, layouts } = latest.current;
+      const action = TYPE_KEYS.find((key) => matches(ws.shortcuts[key], event));
+      if (!action) return;
+      const target = event.target instanceof Element ? event.target : null;
+      // Other text fields and dialogs keep their keys; only the canvas's own editor hands them over.
+      if (target?.closest("input, textarea, select, [role=listbox], [role=menu], [role=dialog], [role=alertdialog]")) return;
+      if (target?.closest("[contenteditable]") && !target.closest("[data-canvas-editor]")) return;
+      const block = currentBlock(ws);
+      if (!block) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const caught = pending.current?.id === block.layerId ? pending.current.patch : {};
+      const style = { ...(block.typography ?? DEFAULT_TYPOGRAPHY), ...caught } as Typography;
+      // The size it is drawn at: the one set, or the one auto-fit chose.
+      const { box } = orientedBox(block.frame);
+      const drawn = !style.autoFit && style.size ? style.size : (layouts?.[block.layerId]?.font_size ?? fittedSize(block.translation ?? "", box.w, box.h));
+      const up = action.startsWith("bigger") || action.startsWith("looser");
+      let patch: Partial<Typography>;
+      switch (action) {
+        case "bigger_type":
+        case "smaller_type":
+          // A size stepped is the size the text draws at, as in Photoshop: it stops fitting.
+          patch = { size: clampTo(Math.round(drawn) + (up ? 1 : -1), MIN_SIZE, MAX_SIZE), autoFit: false };
+          break;
+        case "align_start":
+          patch = { alignment: "Start" };
+          break;
+        case "align_center":
+          patch = { alignment: "Center" };
+          break;
+        case "align_end":
+          patch = { alignment: "End" };
+          break;
+        case "tighter_leading":
+        case "looser_leading":
+          patch = { lineHeight: Math.round(clampTo((style.lineHeight || AUTO_LEADING) + ((up ? 1 : -1) * LEADING_STEP_PX) / drawn, MIN_LEADING, MAX_LEADING) * 1000) / 1000 };
+          break;
+        default:
+          patch = { tracking: clampTo((style.tracking ?? 0) + (up ? TRACKING_STEP : -TRACKING_STEP), MIN_TRACKING, MAX_TRACKING) || undefined };
+      }
+      const mine = { id: block.layerId, patch: { ...caught, ...patch } };
+      pending.current = mine;
+      void ws
+        .updateBlock(block.layerId, { typography: { ...style, ...patch } as Typography, typographyFields: typographyFields(patch) })
+        .finally(() => {
+          if (pending.current === mine) pending.current = null;
+        });
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+  return null;
 }
 
 function FillPrompt({
@@ -2190,6 +2467,7 @@ function Overlays({
   zoom,
   gesture,
   dragging,
+  editing,
   startMove,
   startTransform,
   hoverBlock,
@@ -2198,6 +2476,8 @@ function Overlays({
   zoom: number;
   gesture: Gesture | null;
   dragging?: string;
+  /** The block being typed: the editor draws its own handles. */
+  editing?: string;
   startMove: (event: ReactPointerEvent, block: TextBlock) => void;
   startTransform: TransformStart;
   hoverBlock: (block: TextBlock, rotate?: boolean) => void;
@@ -2228,7 +2508,7 @@ function Overlays({
             index={index}
             points={gesture && "id" in gesture && gesture.id === block.layerId ? gesture.points : block.frame}
             selected={block.layerId === ws.blockId}
-            interactive={ws.tool === "select"}
+            interactive={ws.tool === "select" && block.layerId !== editing}
             ghost={!ws.showBlocks}
             zoom={zoom}
             startMove={startMove}
@@ -2277,7 +2557,6 @@ function BlockOverlay({
   const tag = `${index + 1}`;
   const manual = block.translationOrigin === "user" || block.sourceOrigin === "user" || !block.regionId;
   const { box, quad } = orientedBox(points);
-  const turn = (box.angle * 180) / Math.PI;
   return (
     // opacity-0 still takes the pointer, so a hidden frame shows on hover and can be pressed.
     <g className={cn(!interactive && "pointer-events-none", ghost && !selected && "opacity-0 hover:opacity-100")}>
@@ -2317,38 +2596,52 @@ function BlockOverlay({
               />
             );
           })}
-          {HANDLES.map(([u, v], handle) => {
-            const at = toWorld({ x: (u * box.w) / 2, y: (v * box.h) / 2 }, box);
-            // Corners are small squares; edge handles are bars lying along their edge.
-            const corner = u !== 0 && v !== 0;
-            const [w, h] = corner ? [HANDLE_CORNER, HANDLE_CORNER] : u === 0 ? [HANDLE_BAR, HANDLE_THICK] : [HANDLE_THICK, HANDLE_BAR];
-            return (
-              <g key={handle} className="group/handle" transform={turn ? `rotate(${turn} ${at.x} ${at.y})` : undefined}>
-                <rect
-                  className={HANDLE_SHAPE}
-                  x={at.x - w / zoom / 2}
-                  y={at.y - h / zoom / 2}
-                  width={w / zoom}
-                  height={h / zoom}
-                  rx={(corner ? 2 : HANDLE_THICK / 2) / zoom}
-                />
-                {/* A target about twice the handle's size, so the small mark is easy to grab. */}
-                <rect
-                  className="fill-transparent"
-                  x={at.x - HANDLE_HIT / zoom / 2}
-                  y={at.y - HANDLE_HIT / zoom / 2}
-                  width={HANDLE_HIT / zoom}
-                  height={HANDLE_HIT / zoom}
-                  style={{ cursor: resizeCursor(handle, box.angle) }}
-                  onPointerDown={startTransform && ((event) => startTransform(event, block, "resize", handle))}
-                />
-              </g>
-            );
-          })}
+          <ResizeHandles block={block} box={box} zoom={zoom} startTransform={startTransform} />
         </>
       )}
       {readout && <TransformReadout text={readout} x={box.cx} y={rect.y + rect.height + 10 / zoom} zoom={zoom} />}
     </g>
+  );
+}
+
+/** The eight resize handles of a box: corners are small squares, edges bars lying along their edge. */
+function ResizeHandles({ block, box, zoom, startTransform, keepFocus }: { block: TextBlock; box: OBox; zoom: number; startTransform?: TransformStart; keepFocus?: boolean }) {
+  const turn = (box.angle * 180) / Math.PI;
+  return (
+    <>
+      {HANDLES.map(([u, v], handle) => {
+        const at = toWorld({ x: (u * box.w) / 2, y: (v * box.h) / 2 }, box);
+        const corner = u !== 0 && v !== 0;
+        const [w, h] = corner ? [HANDLE_CORNER, HANDLE_CORNER] : u === 0 ? [HANDLE_BAR, HANDLE_THICK] : [HANDLE_THICK, HANDLE_BAR];
+        return (
+          <g key={handle} className="group/handle" transform={turn ? `rotate(${turn} ${at.x} ${at.y})` : undefined}>
+            <rect className={HANDLE_SHAPE} x={at.x - w / zoom / 2} y={at.y - h / zoom / 2} width={w / zoom} height={h / zoom} rx={(corner ? 2 : HANDLE_THICK / 2) / zoom} />
+            {/* A target about twice the handle's size, so the small mark is easy to grab. */}
+            <rect
+              className="pointer-events-auto fill-transparent"
+              x={at.x - HANDLE_HIT / zoom / 2}
+              y={at.y - HANDLE_HIT / zoom / 2}
+              width={HANDLE_HIT / zoom}
+              height={HANDLE_HIT / zoom}
+              style={{ cursor: resizeCursor(handle, box.angle) }}
+              // Over text being typed, a press must not take the editor's focus.
+              onMouseDown={keepFocus ? (event) => event.preventDefault() : undefined}
+              onPointerDown={startTransform && ((event) => startTransform(event, block, "resize", handle))}
+            />
+          </g>
+        );
+      })}
+    </>
+  );
+}
+
+/** The handles of a box text while it is typed, over its editor: they resize the box, as Photoshop's paragraph type box does. */
+function TypeHandles({ block, frame, page, zoom, startTransform }: { block: TextBlock; frame: Pt[]; page: Page; zoom: number; startTransform: TransformStart }) {
+  const { box } = orientedBox(frame);
+  return (
+    <svg className="pointer-events-none absolute inset-0 z-30 h-full w-full overflow-visible" viewBox={`0 0 ${page.width} ${page.height}`} aria-hidden>
+      <ResizeHandles block={block} box={box} zoom={zoom} startTransform={startTransform} keepFocus />
+    </svg>
   );
 }
 

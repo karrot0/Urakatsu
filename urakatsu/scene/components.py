@@ -358,6 +358,10 @@ class Typography(Component):
     stroke_width: Optional[float] = None
     alignment: Optional[TextAlignment] = None
     writing_mode: Optional[WritingMode] = None
+    # Photoshop's tracking, in thousandths of an em after each character (negative sets them closer), and
+    # leading, as a multiple of the size. Unset (files from before them) is no tracking and the automatic 1.2.
+    tracking: Optional[float] = None
+    line_height: Optional[float] = None
     # Not in Koharu: gradients over the fill and the border, outer border, shadow and glow (Photoshop's layer styles).
     fill_gradient: Optional[Gradient] = None
     stroke_gradient: Optional[Gradient] = None

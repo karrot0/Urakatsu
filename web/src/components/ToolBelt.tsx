@@ -3,7 +3,7 @@
 
 import { memo } from "react";
 
-import { Blend, Brush, Eraser, Hand, Lasso, MousePointer2, Pipette, Sparkles, SquareDashed, Type, WandSparkles, type LucideIcon } from "lucide-react";
+import { Blend, Brush, Eraser, Hand, Lasso, MousePointer2, Pipette, RotateCw, Sparkles, SquareDashed, Type, WandSparkles, type LucideIcon } from "lucide-react";
 
 import { cn } from "cn";
 
@@ -21,9 +21,10 @@ export const TOOL_INFO: Record<Tool, { label: string; icon: LucideIcon }> = {
   decensor: { label: "Decensor", icon: Blend },
   fill: { label: "Generative fill", icon: WandSparkles },
   pan: { label: "Hand", icon: Hand },
+  rotate: { label: "Rotate view", icon: RotateCw },
 };
 
-const ORDER: Tool[] = ["select", "text", "draw", "eraser", "color_picker", "remove", "decensor", "fill", "pan"];
+const ORDER: Tool[] = ["select", "text", "draw", "eraser", "color_picker", "remove", "decensor", "fill", "pan", "rotate"];
 
 const FILL_SHAPES: { shape: FillShape; label: string; icon: LucideIcon }[] = [
   { shape: "rect", label: "Rectangle selection", icon: SquareDashed },
@@ -52,12 +53,12 @@ export const ToolBelt = memo(function ToolBelt() {
       role="toolbar"
       aria-orientation="vertical"
     >
-      {tools.map((tool, index) => {
+      {tools.map((tool) => {
         const { label, icon: Icon } = TOOL_INFO[tool];
         const active = ws.tool === tool;
         return (
           <div key={tool} className="contents">
-            {index === tools.length - 1 && <span className="my-0.5 h-px w-5 bg-line" />}
+            {tool === "pan" && <span className="my-0.5 h-px w-5 bg-line" />}
             <Tooltip
               side="right"
               content={

@@ -569,9 +569,10 @@ class _Traversal:
             writing_mode=writing_mode,
             foreground_color=tuple(fg_color) if fg_color else (0, 0, 0, 255),
             stroke=_resolve_stroke_pair(typography, lettering, user_typo, outer=False),
-            line_height=1.2,
+            line_height=typography.line_height if typography is not None and typography.line_height else 1.2,
             letter_spacing=0.0,
             word_spacing=0.0,
+            tracking=typography.tracking or 0.0 if typography is not None else 0.0,
             text_inset=(4.0, 4.0, 4.0, 4.0),
             point_text=not is_bubble and layout.kind == c.TextLayoutKind.POINT,
             styles=[

@@ -403,6 +403,34 @@ async def test_grpc_typography_field_mask_merges_only_named_properties(workspace
     assert style.preferred_font == "Comic" and style.writing_mode == c.WritingMode.VERTICAL
 
 
+@pytest.mark.asyncio
+async def test_grpc_tracking_and_leading_are_saved_and_cleared(workspace):
+    from urakatsu.scene import components as c
+    servicer = UrakatsuServicer(workspace)
+    project = workspace.create_project("p").id
+    page = workspace.add_page(project, "1.png", page_png()).id
+    layer = workspace.create_text_block(project, page, {"x": 1, "y": 1, "width": 40, "height": 20}).blocks[0].layer_id
+    request = pb.UpdateTextBlockRequest(
+        project_id=project,
+        page_id=page,
+        layer_id=layer,
+        typography=pb.Typography(tracking=-50.0, line_height=1.5, auto_fit=True),
+        fields=["typography", "typography.tracking", "typography.line_height"],
+    )
+    reply = await servicer.UpdateTextBlock(request, None)
+    style = workspace.session(project).snapshot().component(layer, c.Typography)
+    assert (style.tracking, style.line_height) == (-50.0, 1.5)
+    shown = reply.blocks[0].typography
+    assert (shown.tracking, shown.line_height) == (-50.0, 1.5)
+    # Unset in the request (Auto) clears them.
+    request = pb.UpdateTextBlockRequest(
+        project_id=project, page_id=page, layer_id=layer, typography=pb.Typography(auto_fit=True), fields=["typography", "typography.line_height"]
+    )
+    await servicer.UpdateTextBlock(request, None)
+    style = workspace.session(project).snapshot().component(layer, c.Typography)
+    assert style.line_height is None and style.tracking == -50.0
+
+
 def test_frame_edit_clears_a_stored_angle_so_the_frame_sets_the_rotation(workspace):
     import math
 
