@@ -35,3 +35,8 @@ desktop.ini
 # Local agent instructions
 AGENTS.md
 CLAUDE.md
+
+# Local training and StyleNet artifacts
+models/
+notebooks/train_stylenet.ipynb
+urakatsu/training/
