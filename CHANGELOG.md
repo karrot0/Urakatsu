@@ -113,7 +113,7 @@
 - Ignore local StyleNet training artifacts - ([9174425](https://github.com/karrot0/Urakatsu/commit/91744259f2008384cdd1e286cbc0bbd7a5639133))
 
 
-## [0.2.0] - 2026-10-25
+## [0.1.0] - 2026-10-25
 
 ### ⛰️  Features
 
