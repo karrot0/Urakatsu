@@ -81,3 +81,26 @@ def test_listed_models_reads_both_shapes():
 def test_missing_cli_is_not_offered(monkeypatch):
     monkeypatch.setattr(cli_agents.shutil, "which", lambda name: None)
     assert CliAgents().installed() == []
+
+
+def test_owns_recognises_every_cli_naming(monkeypatch, tmp_path):
+    """Permission titles differ per CLI and per version; Antigravity 1.5 drops the server name."""
+    cache = tmp_path / "mcp"
+    (cache / "blender").mkdir(parents=True)
+    (cache / "blender" / "get_scene_info.json").write_text("{}")
+    (cache / "urakatsu").mkdir()
+    (cache / "urakatsu" / "get_scene_info.json").write_text("{}")
+    monkeypatch.setattr(cli_agents, "ANTIGRAVITY_MCP_CACHE", (cache,))
+    session = cli_agents.AcpSession(None, "s", "m", None)
+    session.tools = TOOLS + [ToolSpec("get_scene_info", "Clashes with Blender's.", {"type": "object"})]
+
+    for title in (
+        "mcp__urakatsu__get_page_count",
+        "mcp_urakatsu_get_page_count",
+        "Run mcp_urakatsu_get_page_count",
+        "urakatsu: get_page_count",
+        "MCP Tool get_page_count",
+    ):
+        assert session.owns({"title": title}), title
+    for title in ("MCP Tool run_shell", "Run shell command", "MCP Tool get_scene_info", "get_page_count"):
+        assert not session.owns({"title": title}), title

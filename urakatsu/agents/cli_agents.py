@@ -56,6 +56,21 @@ PROTOCOL_VERSION = 1
 REQUEST_TIMEOUT = 90.0  # initialize / session/new; a CLI may refresh its sign-in or fetch models first
 LIST_TIMEOUT = 45.0
 MCP_SERVER_NAME = "urakatsu"
+# Where Antigravity caches the tools of each MCP server it loads (one ``<tool>.json`` per tool).
+ANTIGRAVITY_MCP_CACHE = (Path.home() / ".gemini" / "antigravity-cli" / "mcp", Path.home() / ".gemini" / "antigravity" / "mcp")
+
+
+def foreign_mcp_tool_names() -> set[str]:
+    """Tool names of the other MCP servers Antigravity loads from the user's global config."""
+    names: set[str] = set()
+    for root in ANTIGRAVITY_MCP_CACHE:
+        try:
+            servers = [d for d in root.iterdir() if d.is_dir() and d.name != MCP_SERVER_NAME]
+        except OSError:
+            continue
+        for server in servers:
+            names.update(f.stem for f in server.glob("*.json"))
+    return names
 TRANSCRIPT_TOOL_LIMIT = 4000
 # How long ``tools/call`` waits for the turn to run the tool before answering with an error.
 TOOL_WAIT = 30 * 60.0
@@ -305,6 +320,7 @@ class AcpConnection:
             )
             outcome = {"outcome": "selected", "optionId": choice["optionId"]} if choice else {"outcome": "cancelled"}
             if session is not None and not own:
+                log.info("refused ACP permission: %s", json.dumps(tool_call, default=str)[:2000])
                 session.update({"sessionUpdate": "_refused", "title": tool_call.get("title") or "a tool"})
             reply: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"], "result": {"outcome": outcome}}
         else:
@@ -494,14 +510,24 @@ class AcpSession:
         """Whether a permission request is for one of this session's Urakatsu tools.
 
         Claude names them ``mcp__urakatsu__<tool>`` (and says the server in ``_meta``), Antigravity
-        ``mcp_urakatsu_<tool>``, others ``urakatsu: <tool>`` or ``<tool>`` in the title."""
+        ``Run mcp_urakatsu_<tool>`` or, without the server, ``MCP Tool <tool>``; others
+        ``urakatsu: <tool>``. Antigravity also loads the user's global MCP servers, so a bare
+        ``MCP Tool`` title counts only when no other server has a tool of that name."""
         names = {spec.name for spec in self.tools}
         server = (((tool_call.get("_meta") or {}).get("claudeCode") or {}).get("mcpServer") or {}).get("name")
         candidates = [str(tool_call.get("name") or ""), str(tool_call.get("title") or "")]
         for text in candidates:
-            for prefix in (f"mcp__{MCP_SERVER_NAME}__", f"mcp_{MCP_SERVER_NAME}_", f"{MCP_SERVER_NAME}: ", f"Run mcp_{MCP_SERVER_NAME}_"):
+            for prefix in (
+                f"mcp__{MCP_SERVER_NAME}__",
+                f"mcp_{MCP_SERVER_NAME}_",
+                f"{MCP_SERVER_NAME}: ",
+                f"Run mcp_{MCP_SERVER_NAME}_",
+            ):
                 if text.startswith(prefix) and text[len(prefix):].strip() in names:
                     return True
+            bare = text[len("MCP Tool "):].strip() if text.startswith("MCP Tool ") else ""
+            if bare in names and bare not in foreign_mcp_tool_names():
+                return True
         return server == MCP_SERVER_NAME and any(text.rsplit("__", 1)[-1] in names for text in candidates)
 
     def fail(self, error: BaseException) -> None:
