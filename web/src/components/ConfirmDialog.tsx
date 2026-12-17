@@ -11,6 +11,8 @@ type Confirmation = {
   description?: string;
   /** The confirming button's label: a verb, such as "Delete". */
   action: string;
+  /** Optional label for the dismissing button (default: "Cancel"). */
+  cancel?: string;
   danger?: boolean;
 };
 
@@ -58,7 +60,7 @@ export function ConfirmHost() {
         </DialogHeader>
         <DialogFooter>
           <Button variant="outline" onClick={() => answer(false)}>
-            Cancel
+            {request?.cancel ?? "Cancel"}
           </Button>
           <Button variant={request?.danger ? "destructive" : "default"} onClick={() => answer(true)}>
             {request?.action}

@@ -33,6 +33,11 @@ export function assetHref(projectId: string, pageId: string, kind: AssetKind, ve
   return `/api/v1/projects/${encodeURIComponent(projectId)}/pages/${encodeURIComponent(pageId)}/assets/${encodeURIComponent(kind)}?v=${encodeURIComponent(version)}`;
 }
 
+/** A stitched vertical preview thumbnail of a chapter's top slices (for webtoon chapter previews). */
+export function chapterThumbnailHref(projectId: string, chapterId: string, version: string): string {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/chapters/${encodeURIComponent(chapterId)}/thumbnail?v=${encodeURIComponent(version)}`;
+}
+
 const urls = new Map<string, string>();
 const pending = new Map<string, Promise<string | null>>();
 
@@ -175,6 +180,20 @@ export async function removePages(projectId: string, pageIds: string[]): Promise
   if (!response.ok) {
     const body = await response.json().catch(() => null);
     throw new Error(typeof body?.detail === "string" ? body.detail : `Remove failed: ${response.status} ${response.statusText}`);
+  }
+}
+
+/** Restitches a webtoon chapter, either automatically (omit `cuts`) or at explicit interior Y cut lines. */
+export async function restitchChapterRequest(projectId: string, chapterId: string, cuts?: number[], stripHeight?: number): Promise<void> {
+  const hasCuts = cuts !== undefined;
+  const response = await fetch(`/api/v1/projects/${encodeURIComponent(projectId)}/chapters/${encodeURIComponent(chapterId)}/restitch`, {
+    method: "POST",
+    headers: hasCuts ? { "content-type": "application/json" } : undefined,
+    body: hasCuts ? JSON.stringify({ cuts, strip_height: stripHeight }) : undefined,
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(typeof body?.detail === "string" ? body.detail : `Restitch failed: ${response.status} ${response.statusText}`);
   }
 }
 

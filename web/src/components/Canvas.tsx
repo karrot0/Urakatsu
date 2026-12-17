@@ -19,7 +19,7 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { flushSync } from "react-dom";
 
-import { CornerDownLeft, GalleryVertical, LoaderCircle, Upload, WandSparkles, X } from "lucide-react";
+import { Check, CornerDownLeft, GalleryVertical, GripHorizontal, LoaderCircle, Plus, RotateCcw, Scissors, Sparkles, Trash2, Upload, WandSparkles, X } from "lucide-react";
 
 import { cn } from "cn";
 
@@ -31,7 +31,9 @@ import { assetHref, assetUrl, assetVersion } from "../api/client";
 import { PAGE_ACCEPT } from "../api/imports";
 import type { Page, RasterLayer, TextBlock, Typography } from "../gen/urakatsu/v1/urakatsu_pb";
 import { matches } from "../shortcuts";
-import { BRUSH_SIZES, DEFAULT_SHORTCUTS, MIN_BRUSH, NUDGES, TOOLS, TYPE_KEYS, chapterOf, currentBlock, currentPage, selectedPages, useWorkspace, type FillShape, type ShortcutAction, type Tool } from "../state/workspace";
+import { BRUSH_SIZES, DEFAULT_SHORTCUTS, MIN_BRUSH, NUDGES, STAGES, TOOLS, TYPE_KEYS, chapterOf, currentBlock, currentPage, selectedPages, stageDone, useWorkspace, type FillShape, type ShortcutAction, type Tool } from "../state/workspace";
+import { confirm } from "./ConfirmDialog";
+import { cutsChanged, hasRenderableWork, initialCutsFromItems, insertCut, moveCut, removeCut, slicesFromCuts, visibleSliceWindow } from "../webtoonCuts";
 import { Slider } from "./primitives";
 import { useFontFaces } from "../fontFaces";
 import { blockFace, useStyles } from "../lettering";
@@ -248,7 +250,7 @@ type Strip = { key: string; items: { page: Page; top: number }[]; width: number;
 /** A chapter's pages stacked edge to edge: each page's top in strip pixels, the widest page's width. */
 function useStrip(pageIds: string[] | undefined, pages: Page[] | undefined): Strip | null {
   return useMemo(() => {
-    if (!pageIds || pageIds.length < 2 || !pages) return null;
+    if (!pageIds || pageIds.length < 1 || !pages) return null;
     const byId = new Map(pages.map((p) => [p.id, p]));
     let top = 0;
     const items = [];
@@ -258,6 +260,7 @@ function useStrip(pageIds: string[] | undefined, pages: Page[] | undefined): Str
       items.push({ page, top });
       top += page.height;
     }
+    if (!items.length) return null;
     return { key: pageIds.join(","), items, width: Math.max(...items.map((item) => item.page.width)), height: top };
   }, [pageIds, pages]);
 }
@@ -400,6 +403,14 @@ export function Canvas() {
   const addTo = chapter ?? ws.project?.chapters[ws.project.chapters.length - 1];
   const [fileOver, setFileOver] = useState(false);
   const strip = useStrip(webtoon && reader ? chapter?.pageIds : undefined, ws.project?.pages);
+  // Viewport-virtualized slice range [startIndex, endIndex] (visible viewport + ~1 screen buffer).
+  const [stripWindow, setStripWindow] = useState<[number, number]>([0, 3]);
+  // Visual cut-line adjustment state (draft interior Y rows in strip pixel coordinates).
+  const [draftCuts, setDraftCuts] = useState<number[]>([]);
+  const [addingCut, setAddingCut] = useState(false);
+  const [applyingCuts, setApplyingCuts] = useState(false);
+  const baseCuts = useMemo(() => (strip ? initialCutsFromItems(strip.items) : []), [strip]);
+  const cutsDirty = ws.adjustingCuts && cutsChanged(draftCuts, baseCuts);
   const [zoom, setZoom] = useState(1);
   const [fittedFor, setFittedFor] = useState<string | null>(null);
   const [url, setUrl] = useState<string | null>(null);
@@ -729,10 +740,21 @@ export function Canvas() {
   }, [page?.id, strip?.key]);
 
   // Scrolling the strip makes the page under the middle of the view the current one, unless
-  // something is going on in the current page (a stroke, a move, text editing, a fill selection).
-  const holdPage = (!!gesture && gesture.kind !== "pan") || !!editing || !!nudge || !!selection || selectedPages(ws).length > 1;
+  // something is going on in the current page (a stroke, a move, text editing, a fill selection, or cut editing).
+  const holdPage = ws.adjustingCuts || (!!gesture && gesture.kind !== "pan") || !!editing || !!nudge || !!selection || selectedPages(ws).length > 1;
   const stripState = useRef({ holdPage, pageId: page?.id, showPage });
   stripState.current = { holdPage, pageId: page?.id, showPage };
+  const updateVisibleWindow = useCallback(() => {
+    const el = scroll.current;
+    if (!strip || !el) return;
+    const [nextStart, nextEnd] = visibleSliceWindow(strip.items, el.scrollTop, el.clientHeight, padY, zoom);
+    setStripWindow((prev) => (prev[0] === nextStart && prev[1] === nextEnd ? prev : [nextStart, nextEnd]));
+  }, [strip, padY, zoom]);
+
+  useLayoutEffect(() => {
+    updateVisibleWindow();
+  }, [updateVisibleWindow, viewport]);
+
   useEffect(() => {
     const el = scroll.current;
     if (!strip || !el) return;
@@ -740,6 +762,7 @@ export function Canvas() {
     const onScroll = () => {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
+        updateVisibleWindow();
         if (placedScroll.current !== null && Math.abs(el.scrollTop - placedScroll.current) < 2) return;
         placedScroll.current = null;
         const state = stripState.current;
@@ -754,7 +777,70 @@ export function Canvas() {
       cancelAnimationFrame(frame);
       el.removeEventListener("scroll", onScroll);
     };
-  }, [strip, zoom, padY]);
+  }, [strip, zoom, padY, updateVisibleWindow]);
+
+  // Keep draft cuts synchronized when entering cut-adjustment mode or switching chapters.
+  useEffect(() => {
+    if (!ws.adjustingCuts || !strip) {
+      setAddingCut(false);
+      return;
+    }
+    if (!reader) setReader(true);
+    setDraftCuts(baseCuts);
+    setAddingCut(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ws.adjustingCuts, strip?.key]);
+
+  // Escape leaves Add-cut mode first, then exits cut adjustment.
+  useEffect(() => {
+    if (!ws.adjustingCuts) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      if (addingCut) setAddingCut(false);
+      else ws.setAdjustingCuts(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [ws.adjustingCuts, addingCut, ws]);
+
+  const confirmChapterRestitch = useCallback(
+    async (title: string, description: string, action: string) => {
+      if (!strip) return false;
+      const worked = strip.items.filter(({ page: item }) => STAGES.some((stage) => stageDone(item, stage))).length;
+      if (!worked) return true;
+      return confirm({
+        title,
+        description: `${description} Work on ${worked} of its slice${worked === 1 ? "" : "s"} (text, cleanup) will be discarded. You can undo this.`,
+        action,
+        danger: true,
+      });
+    },
+    [strip],
+  );
+
+  const applyDraftCuts = useCallback(async () => {
+    if (!chapter || !strip || applyingCuts) return;
+    if (!(await confirmChapterRestitch(`Apply ${draftCuts.length + 1} slices to ${chapter.name}?`, "The chapter will be re-sliced at your chosen cut lines.", "Apply cuts"))) return;
+    setApplyingCuts(true);
+    try {
+      await ws.restitchChapter(chapter.id, draftCuts, Math.round(strip.height));
+      ws.setAdjustingCuts(false);
+    } finally {
+      setApplyingCuts(false);
+    }
+  }, [chapter, strip, applyingCuts, confirmChapterRestitch, draftCuts, ws]);
+
+  const autoRestitchChapter = useCallback(async () => {
+    if (!chapter || !strip || applyingCuts) return;
+    if (!(await confirmChapterRestitch(`Auto-restitch ${chapter.name}?`, "SmartStitch will join the strip and pick cuts away from text and panels.", "Auto-restitch"))) return;
+    setApplyingCuts(true);
+    try {
+      await ws.restitchChapter(chapter.id);
+    } finally {
+      setApplyingCuts(false);
+    }
+  }, [chapter, strip, applyingCuts, confirmChapterRestitch, ws]);
 
   useLayoutEffect(() => {
     const pending = anchor.current;
@@ -1571,8 +1657,24 @@ export function Canvas() {
           </span>
         </div>
       )}
-      {page && <ToolBelt />}
-      {page && ws.project && <TypeKeys page={page} projectId={ws.project.id} />}
+      {page && !ws.adjustingCuts && <ToolBelt />}
+      {page && ws.project && !ws.adjustingCuts && <TypeKeys page={page} projectId={ws.project.id} />}
+      {ws.adjustingCuts && strip && chapter && (
+        <CutToolbar
+          chapterName={chapter.name}
+          sliceCount={draftCuts.length + 1}
+          cutCount={draftCuts.length}
+          adding={addingCut}
+          dirty={cutsDirty}
+          applying={applyingCuts}
+          disabled={ws.job?.status === "running"}
+          onToggleAdd={() => setAddingCut((on) => !on)}
+          onAuto={() => void autoRestitchChapter()}
+          onReset={() => setDraftCuts(baseCuts)}
+          onCancel={() => ws.setAdjustingCuts(false)}
+          onApply={() => void applyDraftCuts()}
+        />
+      )}
       {page && turn !== 0 && (
         <button
           type="button"
@@ -1600,12 +1702,18 @@ export function Canvas() {
             {strip && (
               <StripPages
                 strip={strip}
+                startIndex={stripWindow[0]}
+                endIndex={stripWindow[1]}
+                activePageId={page.id}
                 projectId={ws.project!.id}
                 view={ws.view}
+                showBlocks={ws.showBlocks}
+                showRegions={ws.showRegions}
                 zoom={zoom}
                 left={padX}
                 top={padY}
                 onPointerDown={(event, id) => {
+                  if (ws.adjustingCuts) return;
                   if (event.button === 1 || ws.tool === "pan" || spaceHeld) {
                     // Dragging the strip pans it, from any page.
                     if (!scroll.current || !svg.current) return;
@@ -1618,207 +1726,225 @@ export function Canvas() {
                 }}
               />
             )}
-            <div
-              className={cn("absolute", strip ? "" : "rounded-pill bg-surface shadow-floating")}
-              style={{ width: page.width * zoom, height: page.height * zoom, left: padX + pageLeft * zoom, top: padY + pageTop * zoom }}
-            >
-              {(!url || urlPage !== page.id) && (
-                // Until the page's own image is decoded, its sidebar thumbnail (already loaded) stands in:
-                // the last page's image would show under this page's blocks.
-                <img
-                  className="block rounded-[inherit] select-none"
-                  src={assetHref(projectId!, page.id, "thumbnail", assetVersion(page, "thumbnail"))}
-                  width={page.width * zoom}
-                  height={page.height * zoom}
-                  alt=""
-                  draggable={false}
-                />
-              )}
-              {url && urlPage === page.id && (
-                <img
-                  ref={baseImage}
-                  className="block rounded-[inherit] select-none"
-                  src={url}
-                  width={page.width * zoom}
-                  height={page.height * zoom}
-                  alt={page.name}
-                  draggable={false}
-                  onLoad={() => setShown(urlVersion.current)}
-                />
-              )}
-              {url && textUrl && urlPage === page.id && (
-                // The render's text as vectors over the art, drawn at the zoomed size rather than scaled up from the page's pixels.
-                <img
-                  ref={textImage}
-                  className="pointer-events-none absolute inset-0 max-w-none select-none"
-                  src={textUrl}
-                  width={page.width * zoom}
-                  height={page.height * zoom}
-                  alt=""
-                  draggable={false}
-                />
-              )}
-              {showLayers &&
-                rasters.map((layer) => (
-                  <LayerCanvas
-                    key={layer.id}
-                    page={page}
-                    layer={layer}
-                    projectId={ws.project!.id}
-                    version={assetVersion(page, `layer:${layer.id}`)}
-                    register={(canvas) => {
-                      if (canvas) layerCanvases.current.set(layer.id, canvas);
-                      else layerCanvases.current.delete(layer.id);
+            {!ws.adjustingCuts && (
+              <div
+                className={cn("absolute", strip ? "" : "rounded-pill bg-surface shadow-floating")}
+                style={{ width: page.width * zoom, height: page.height * zoom, left: padX + pageLeft * zoom, top: padY + pageTop * zoom }}
+              >
+                {!strip && (!url || urlPage !== page.id) && (
+                  // Until the page's own image is decoded in single-page mode, its sidebar thumbnail stands in;
+                  // in strip mode <StripPages> already displays the full-res slice underneath.
+                  <img
+                    className="block rounded-[inherit] select-none"
+                    src={assetHref(projectId!, page.id, "thumbnail", assetVersion(page, "thumbnail"))}
+                    width={page.width * zoom}
+                    height={page.height * zoom}
+                    alt=""
+                    draggable={false}
+                  />
+                )}
+                {url && urlPage === page.id && (
+                  <img
+                    ref={baseImage}
+                    className="block rounded-[inherit] select-none"
+                    src={url}
+                    width={page.width * zoom}
+                    height={page.height * zoom}
+                    alt={page.name}
+                    draggable={false}
+                    onLoad={() => setShown(urlVersion.current)}
+                  />
+                )}
+                {url && textUrl && urlPage === page.id && (
+                  // The render's text as vectors over the art, drawn at the zoomed size rather than scaled up from the page's pixels.
+                  <img
+                    ref={textImage}
+                    className="pointer-events-none absolute inset-0 max-w-none select-none"
+                    src={textUrl}
+                    width={page.width * zoom}
+                    height={page.height * zoom}
+                    alt=""
+                    draggable={false}
+                  />
+                )}
+                {showLayers &&
+                  rasters.map((layer) => (
+                    <LayerCanvas
+                      key={layer.id}
+                      page={page}
+                      layer={layer}
+                      projectId={ws.project!.id}
+                      version={assetVersion(page, `layer:${layer.id}`)}
+                      register={(canvas) => {
+                        if (canvas) layerCanvases.current.set(layer.id, canvas);
+                        else layerCanvases.current.delete(layer.id);
+                      }}
+                    />
+                  ))}
+                <canvas ref={pendingPaint} className={layerCanvasClass} width={page.width} height={page.height} />
+                <canvas ref={mask} className={cn(layerCanvasClass, "opacity-[0.45]")} width={page.width} height={page.height} />
+                {page.assets.includes("censor-mask") && ws.showRegions && (ws.tool === "decensor" || !rasters.some((layer) => layer.kind === "decensor")) && (
+                  // The saved censor mask, in the colour of the brush: what a run would reconstruct. Like
+                  // the balloon and panel outlines it shows once detected, until the art is rebuilt.
+                  <div
+                    className={cn(layerCanvasClass, "bg-[#e5484d] opacity-[0.45]")}
+                    style={{
+                      maskImage: `url("${assetHref(ws.project!.id, page.id, "censor-mask", assetVersion(page, "censor-mask"))}")`,
+                      maskMode: "luminance",
+                      maskSize: "100% 100%",
                     }}
                   />
-                ))}
-              <canvas ref={pendingPaint} className={layerCanvasClass} width={page.width} height={page.height} />
-              <canvas ref={mask} className={cn(layerCanvasClass, "opacity-[0.45]")} width={page.width} height={page.height} />
-              {page.assets.includes("censor-mask") && ws.showRegions && (ws.tool === "decensor" || !rasters.some((layer) => layer.kind === "decensor")) && (
-                // The saved censor mask, in the colour of the brush: what a run would reconstruct. Like
-                // the balloon and panel outlines it shows once detected, until the art is rebuilt.
-                <div
-                  className={cn(layerCanvasClass, "bg-[#e5484d] opacity-[0.45]")}
-                  style={{
-                    maskImage: `url("${assetHref(ws.project!.id, page.id, "censor-mask", assetVersion(page, "censor-mask"))}")`,
-                    maskMode: "luminance",
-                    maskSize: "100% 100%",
-                  }}
-                />
-              )}
-              {comparing && (
-                // The artwork before the fill, cut off at the divider: before on its left, the result on its right.
-                <img
-                  className="pointer-events-none absolute select-none"
-                  src={comparing.url}
-                  alt=""
-                  draggable={false}
-                  style={{
-                    left: comparing.bounds.x * zoom,
-                    top: comparing.bounds.y * zoom,
-                    width: comparing.bounds.width * zoom,
-                    height: comparing.bounds.height * zoom,
-                    clipPath: `inset(0 ${(1 - comparing.position) * 100}% 0 0)`,
-                  }}
-                />
-              )}
-              {ws.job?.previews
-                ?.filter((preview) => preview.page === page.id)
-                .map((preview, index, shown) => (
-                  // A diffusion model's result so far, laid over its crop until the stage commits.
-                  <div
-                    key={`${preview.box.x},${preview.box.y},${preview.box.width},${preview.box.height}`}
-                    className="pointer-events-none absolute"
-                    style={{ left: preview.box.x * zoom, top: preview.box.y * zoom, width: preview.box.width * zoom, height: preview.box.height * zoom }}
-                  >
-                    <img className="h-full w-full select-none" src={preview.url} alt="" draggable={false} />
-                    {index === shown.length - 1 && preview.steps > 0 && (
-                      <span className="absolute left-1.5 top-1.5 rounded-pill bg-surface-over px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-fg-2 shadow-floating">
-                        {preview.step}/{preview.steps}
-                      </span>
-                    )}
-                  </div>
-                ))}
-              {lifted && (
-                // The moving or turning block's text lifted off the render, over the render as it is without it.
-                <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]" aria-hidden>
-                  <img className="absolute max-w-none select-none" src={lifted.under} alt="" draggable={false} style={{ left: lifted.x * zoom, top: lifted.y * zoom, width: lifted.width * zoom, height: lifted.height * zoom }} />
+                )}
+                {comparing && (
+                  // The artwork before the fill, cut off at the divider: before on its left, the result on its right.
                   <img
-                    ref={liftText}
-                    className="absolute max-w-none select-none will-change-transform"
-                    src={lifted.text}
+                    className="pointer-events-none absolute select-none"
+                    src={comparing.url}
                     alt=""
                     draggable={false}
                     style={{
-                      left: lifted.x * zoom,
-                      top: lifted.y * zoom,
-                      width: lifted.width * zoom,
-                      height: lifted.height * zoom,
-                      // Turned about the block's center, where a rotation turns it.
-                      transformOrigin: `${(lifted.box.cx - lifted.x) * zoom}px ${(lifted.box.cy - lifted.y) * zoom}px`,
-                      transform: liftAt,
+                      left: comparing.bounds.x * zoom,
+                      top: comparing.bounds.y * zoom,
+                      width: comparing.bounds.width * zoom,
+                      height: comparing.bounds.height * zoom,
+                      clipPath: `inset(0 ${(1 - comparing.position) * 100}% 0 0)`,
                     }}
                   />
-                </div>
-              )}
-              <svg
-                ref={svg}
-                // touch-none: a pen or finger drag draws instead of scrolling the page (which would cancel the stroke).
-                className="absolute inset-0 h-full w-full touch-none"
-                viewBox={`0 0 ${page.width} ${page.height}`}
-                style={{ cursor: svgCursor }}
-                onPointerDown={onPointerDown}
-                onPointerMove={onPointerMove}
-                onPointerUp={onPointerUp}
-                onPointerLeave={() => !gesture && moveRing(null)}
-                onPointerCancel={cancelGesture}
-              >
-                <Overlays
-                  page={page}
-                  zoom={zoom}
-                  gesture={gesture ?? (nudge ? { kind: "move", start: { x: 0, y: 0 }, ...nudge } : null)}
-                  dragging={gesture?.kind === "move" && !gesture.copy ? gesture.id : undefined}
-                  editing={editing ?? undefined}
-                  startMove={startMove}
-                  startTransform={startTransform}
-                  hoverBlock={hoverBlock}
-                />
-                {gesture?.kind === "select" ? <Marquee points={gesture.points} /> : selection && <Marquee points={selection.points} busy={filling} />}
-                {comparing && <CompareDivider bounds={comparing.bounds} position={comparing.position} zoom={zoom} onPointerDown={startCompare} />}
-              </svg>
-              {brushCursor && !osRing && (
-                // Too big for a cursor image: a ring on its own compositor layer, moved by transform (inside the SVG, every move repainted all the overlays).
-                <div
-                  ref={brushRing}
-                  className="pointer-events-none absolute left-0 top-0 rounded-full border-[1.5px] border-[var(--n-950)] shadow-[0_0_1px_white,inset_0_0_1px_white] will-change-transform"
-                  style={{ width: ws.brush.diameter * zoom, height: ws.brush.diameter * zoom, ...ringPlacement(cursor.current, ws.brush.diameter, zoom) }}
-                  aria-hidden
-                />
-              )}
-              {gesture?.kind === "move" && (
-                // The transform goes on a wrapper: on the <svg> itself it would re-lay-out the SVG text on every move.
-                <div ref={dragLayer} className="pointer-events-none absolute inset-0 will-change-transform" aria-hidden>
-                  <svg className="h-full w-full" viewBox={`0 0 ${page.width} ${page.height}`}>
-                    {page.blocks.map((block, index) =>
-                      block.layerId === gesture.id ? <BlockOverlay key={block.layerId} block={block} index={index} points={gesture.origin} selected interactive={ws.tool === "select"} zoom={zoom} /> : null,
-                    )}
-                  </svg>
-                </div>
-              )}
-              {editingBlock && editFrame && (
-                <>
-                  {/* The editor sits in a layer of its own, which a drag of the text moves (see startTypeMove). */}
-                  <div ref={editorLayer} className="pointer-events-none absolute inset-0 will-change-transform">
-                    <CanvasTextEditor
-                      key={editingBlock.layerId}
-                      block={editingBlock}
-                      frame={editFrame}
-                      page={page}
-                      projectId={ws.project.id}
-                      zoom={zoom}
-                      onDone={() => setEditing(null)}
-                      onMove={(event) => startTypeMove(event, editingBlock)}
+                )}
+                {ws.job?.previews
+                  ?.filter((preview) => preview.page === page.id)
+                  .map((preview, index, shown) => (
+                    // A diffusion model's result so far, laid over its crop until the stage commits.
+                    <div
+                      key={`${preview.box.x},${preview.box.y},${preview.box.width},${preview.box.height}`}
+                      className="pointer-events-none absolute"
+                      style={{ left: preview.box.x * zoom, top: preview.box.y * zoom, width: preview.box.width * zoom, height: preview.box.height * zoom }}
+                    >
+                      <img className="h-full w-full select-none" src={preview.url} alt="" draggable={false} />
+                      {index === shown.length - 1 && preview.steps > 0 && (
+                        <span className="absolute left-1.5 top-1.5 rounded-pill bg-surface-over px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-fg-2 shadow-floating">
+                          {preview.step}/{preview.steps}
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                {lifted && (
+                  // The moving or turning block's text lifted off the render, over the render as it is without it.
+                  <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]" aria-hidden>
+                    <img className="absolute max-w-none select-none" src={lifted.under} alt="" draggable={false} style={{ left: lifted.x * zoom, top: lifted.y * zoom, width: lifted.width * zoom, height: lifted.height * zoom }} />
+                    <img
+                      ref={liftText}
+                      className="absolute max-w-none select-none will-change-transform"
+                      src={lifted.text}
+                      alt=""
+                      draggable={false}
+                      style={{
+                        left: lifted.x * zoom,
+                        top: lifted.y * zoom,
+                        width: lifted.width * zoom,
+                        height: lifted.height * zoom,
+                        // Turned about the block's center, where a rotation turns it.
+                        transformOrigin: `${(lifted.box.cx - lifted.x) * zoom}px ${(lifted.box.cy - lifted.y) * zoom}px`,
+                        transform: liftAt,
+                      }}
                     />
                   </div>
-                  {/* A box text's frame shows its handles while it is typed, which resize the box. */}
-                  {editingBlock.layoutKind !== "point" && gesture?.kind !== "move" && <TypeHandles block={editingBlock} frame={editFrame} page={page} zoom={zoom} startTransform={startTransform} />}
-                </>
-              )}
-              {selection && (!gesture || gesture.kind === "compare") && (
-                <FillPrompt
-                  bounds={boundsOf(selection.points)}
-                  page={page}
-                  zoom={zoom}
-                  prompt={fillPrompt}
-                  setPrompt={setFillPrompt}
-                  filling={filling}
-                  joined={fillJoined}
-                  compare={comparing ? { position: comparing.position, set: (position) => setComparison((current) => current && { ...current, position }) } : undefined}
-                  onGenerate={() => void generateFill()}
-                  onCancel={() => (filling ? void ws.stop() : setSelection(null))}
-                />
-              )}
-            </div>
+                )}
+                <svg
+                  ref={svg}
+                  // touch-none: a pen or finger drag draws instead of scrolling the page (which would cancel the stroke).
+                  className="absolute inset-0 h-full w-full touch-none"
+                  viewBox={`0 0 ${page.width} ${page.height}`}
+                  style={{ cursor: svgCursor }}
+                  onPointerDown={onPointerDown}
+                  onPointerMove={onPointerMove}
+                  onPointerUp={onPointerUp}
+                  onPointerLeave={() => !gesture && moveRing(null)}
+                  onPointerCancel={cancelGesture}
+                >
+                  <Overlays
+                    page={page}
+                    zoom={zoom}
+                    gesture={gesture ?? (nudge ? { kind: "move", start: { x: 0, y: 0 }, ...nudge } : null)}
+                    dragging={gesture?.kind === "move" && !gesture.copy ? gesture.id : undefined}
+                    editing={editing ?? undefined}
+                    startMove={startMove}
+                    startTransform={startTransform}
+                    hoverBlock={hoverBlock}
+                  />
+                  {gesture?.kind === "select" ? <Marquee points={gesture.points} /> : selection && <Marquee points={selection.points} busy={filling} />}
+                  {comparing && <CompareDivider bounds={comparing.bounds} position={comparing.position} zoom={zoom} onPointerDown={startCompare} />}
+                </svg>
+                {brushCursor && !osRing && (
+                  // Too big for a cursor image: a ring on its own compositor layer, moved by transform (inside the SVG, every move repainted all the overlays).
+                  <div
+                    ref={brushRing}
+                    className="pointer-events-none absolute left-0 top-0 rounded-full border-[1.5px] border-[var(--n-950)] shadow-[0_0_1px_white,inset_0_0_1px_white] will-change-transform"
+                    style={{ width: ws.brush.diameter * zoom, height: ws.brush.diameter * zoom, ...ringPlacement(cursor.current, ws.brush.diameter, zoom) }}
+                    aria-hidden
+                  />
+                )}
+                {gesture?.kind === "move" && (
+                  // The transform goes on a wrapper: on the <svg> itself it would re-lay-out the SVG text on every move.
+                  <div ref={dragLayer} className="pointer-events-none absolute inset-0 will-change-transform" aria-hidden>
+                    <svg className="h-full w-full" viewBox={`0 0 ${page.width} ${page.height}`}>
+                      {page.blocks.map((block, index) =>
+                        block.layerId === gesture.id ? <BlockOverlay key={block.layerId} block={block} index={index} points={gesture.origin} selected interactive={ws.tool === "select"} zoom={zoom} /> : null,
+                      )}
+                    </svg>
+                  </div>
+                )}
+                {editingBlock && editFrame && (
+                  <>
+                    {/* The editor sits in a layer of its own, which a drag of the text moves (see startTypeMove). */}
+                    <div ref={editorLayer} className="pointer-events-none absolute inset-0 will-change-transform">
+                      <CanvasTextEditor
+                        key={editingBlock.layerId}
+                        block={editingBlock}
+                        frame={editFrame}
+                        page={page}
+                        projectId={ws.project.id}
+                        zoom={zoom}
+                        onDone={() => setEditing(null)}
+                        onMove={(event) => startTypeMove(event, editingBlock)}
+                      />
+                    </div>
+                    {/* A box text's frame shows its handles while it is typed, which resize the box. */}
+                    {editingBlock.layoutKind !== "point" && gesture?.kind !== "move" && <TypeHandles block={editingBlock} frame={editFrame} page={page} zoom={zoom} startTransform={startTransform} />}
+                  </>
+                )}
+                {selection && (!gesture || gesture.kind === "compare") && (
+                  <FillPrompt
+                    bounds={boundsOf(selection.points)}
+                    page={page}
+                    zoom={zoom}
+                    prompt={fillPrompt}
+                    setPrompt={setFillPrompt}
+                    filling={filling}
+                    joined={fillJoined}
+                    compare={comparing ? { position: comparing.position, set: (position) => setComparison((current) => current && { ...current, position }) } : undefined}
+                    onGenerate={() => void generateFill()}
+                    onCancel={() => (filling ? void ws.stop() : setSelection(null))}
+                  />
+                )}
+              </div>
+            )}
+            {ws.adjustingCuts && strip && (
+              <CutOverlay
+                strip={strip}
+                cuts={draftCuts}
+                adding={addingCut}
+                zoom={zoom}
+                left={padX}
+                top={padY}
+                onMove={(index, y) => setDraftCuts((current) => moveCut(current, index, y, strip.height))}
+                onAdd={(y) => {
+                  setDraftCuts((current) => insertCut(current, y, strip.height) ?? current);
+                  setAddingCut(false);
+                }}
+                onRemove={(index) => setDraftCuts((current) => removeCut(current, index))}
+              />
+            )}
           </div>
         </ScrollArea>
       )}
@@ -1829,9 +1955,31 @@ export function Canvas() {
           fit={fit}
           fitKey={ws.shortcuts.fit}
           missing={missing}
-          width={page.width}
-          height={page.height}
-          reader={webtoon ? { on: reader, set: setReader } : undefined}
+          width={Math.round(strip?.width ?? page.width)}
+          height={Math.round(strip?.height ?? page.height)}
+          sliceCount={strip?.items.length}
+          reader={
+            webtoon
+              ? {
+                  on: reader,
+                  set: (on) => {
+                    if (!on && ws.adjustingCuts) ws.setAdjustingCuts(false);
+                    setReader(on);
+                  },
+                }
+              : undefined
+          }
+          cuts={
+            webtoon && chapter
+              ? {
+                  on: ws.adjustingCuts,
+                  set: (on) => {
+                    if (on && !reader) setReader(true);
+                    ws.setAdjustingCuts(on);
+                  },
+                }
+              : undefined
+          }
         />
       )}
     </div>
@@ -1847,7 +1995,9 @@ const StatusBar = memo(function StatusBar({
   missing,
   width,
   height,
+  sliceCount,
   reader,
+  cuts,
 }: {
   zoom: number;
   setZoom: (zoom: number) => void;
@@ -1856,8 +2006,12 @@ const StatusBar = memo(function StatusBar({
   missing: boolean;
   width: number;
   height: number;
+  /** Strip mode: number of slices stitched into the strip. */
+  sliceCount?: number;
   /** Webtoon projects: the strip reader, on or off. */
   reader?: { on: boolean; set: (on: boolean) => void };
+  /** Webtoon projects: interactive visual cut-line adjustment mode. */
+  cuts?: { on: boolean; set: (on: boolean) => void };
 }) {
   return (
     // A phone pinches to zoom; its glass toolbar takes the bottom edge.
@@ -1870,6 +2024,16 @@ const StatusBar = memo(function StatusBar({
       </div>
       {missing && <span className="text-warning">Render not ready: showing the source.</span>}
       <span style={{ flex: 1 }} />
+      {cuts && (
+        <button
+          className="inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-pill bg-transparent px-1.5 text-xs text-fg-3 hover:bg-hover hover:text-fg aria-pressed:bg-brand-weak aria-pressed:text-brand aria-pressed:[&_svg]:text-brand"
+          aria-pressed={cuts.on}
+          title={cuts.on ? "Finish adjusting cut lines" : "Adjust stitch cut lines visually on the strip"}
+          onClick={() => cuts.set(!cuts.on)}
+        >
+          <Scissors size={14} /> Cuts
+        </button>
+      )}
       {reader && (
         <button
           className="inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-pill bg-transparent px-1.5 text-xs text-fg-3 hover:bg-hover hover:text-fg aria-pressed:text-fg aria-pressed:[&_svg]:text-brand"
@@ -1882,48 +2046,63 @@ const StatusBar = memo(function StatusBar({
       )}
       <span>
         {width} × {height} px
+        {sliceCount !== undefined && ` · ${sliceCount} ${sliceCount === 1 ? "slice" : "slices"}`}
       </span>
     </footer>
   );
 });
 
-/** The strip's pages as plain images, edge to edge. Tops are floored and bottoms ceiled to whole
- * screen pixels, so neighbours overlap by under a pixel rather than leave a hairline between them;
- * the current page is drawn over its own image once its layers are ready. */
+/** Viewport-virtualized multi-slice strip view: renders full-res images, cleanup/paint layers,
+ * censor masks, and SVG overlays for all slices intersecting the visible viewport (+ ~1 screen buffer).
+ * Tops are floored and bottoms ceiled to whole screen pixels so neighboring slices meet seamlessly. */
 const StripPages = memo(function StripPages({
   strip,
+  startIndex,
+  endIndex,
+  activePageId,
   projectId,
   view,
+  showBlocks,
+  showRegions,
   zoom,
   left,
   top,
   onPointerDown,
 }: {
   strip: Strip;
+  startIndex: number;
+  endIndex: number;
+  activePageId: string;
   projectId: string;
   view: string;
+  showBlocks: boolean;
+  showRegions: boolean;
   zoom: number;
   left: number;
   top: number;
   onPointerDown: (event: ReactPointerEvent, pageId: string) => void;
 }) {
+  const visible = strip.items.slice(Math.max(0, startIndex), Math.min(strip.items.length, endIndex + 1));
   return (
     <>
       <div className="pointer-events-none absolute bg-surface shadow-floating" style={{ left, top, width: strip.width * zoom, height: strip.height * zoom }} />
-      {strip.items.map(({ page, top: y }) => {
-        // The render once the page has one worth showing (its art, with its text as vectors over it, as on the
-        // current page); until then the source, without a render per page.
-        const rendered = view === "render" && page.stages.some((stage) => stage.done);
+      {visible.map(({ page, top: y }) => {
+        const rendered = view === "render" && hasRenderableWork(page);
         const kind = rendered ? "render-base" : "source";
         const from = Math.floor(y * zoom);
-        const placed = { left: left + ((strip.width - page.width) / 2) * zoom, top: top + from, width: page.width * zoom, height: Math.ceil((y + page.height) * zoom) - from };
+        const heightPx = Math.ceil((y + page.height) * zoom) - from;
+        const placed: CSSProperties = { left: left + ((strip.width - page.width) / 2) * zoom, top: top + from, width: page.width * zoom, height: heightPx };
+        const isNeighbor = page.id !== activePageId;
+        const visibleRasters = view === "cleanup" && isNeighbor ? page.rasterLayers.filter((layer) => layer.visible) : [];
+        const showCensor = isNeighbor && showRegions && page.assets.includes("censor-mask") && !page.rasterLayers.some((layer) => layer.kind === "decensor");
+        const hasOverlaySvg = isNeighbor && ((showRegions && page.regions.length > 0) || (showBlocks && page.blocks.length > 0));
+
         return (
           <Fragment key={page.id}>
             <img
               className="absolute max-w-none select-none"
               src={assetHref(projectId, page.id, kind, assetVersion(page, kind))}
               alt={page.name}
-              loading="lazy"
               decoding="async"
               draggable={false}
               style={placed}
@@ -1934,11 +2113,68 @@ const StripPages = memo(function StripPages({
                 className="pointer-events-none absolute max-w-none select-none"
                 src={assetHref(projectId, page.id, "render-text", assetVersion(page, "render-text"))}
                 alt=""
-                loading="lazy"
                 decoding="async"
                 draggable={false}
                 style={{ ...placed, height: page.height * zoom, top: top + y * zoom }}
               />
+            )}
+            {visibleRasters.map((layer) => (
+              <img
+                key={layer.id}
+                className="pointer-events-none absolute max-w-none select-none"
+                src={assetHref(projectId, page.id, `layer:${layer.id}`, assetVersion(page, `layer:${layer.id}`))}
+                alt=""
+                decoding="async"
+                draggable={false}
+                style={{ ...placed, opacity: layer.opacity || 1 }}
+              />
+            ))}
+            {showCensor && (
+              <div
+                className="pointer-events-none absolute bg-[#e5484d] opacity-[0.45]"
+                style={{
+                  ...placed,
+                  maskImage: `url("${assetHref(projectId, page.id, "censor-mask", assetVersion(page, "censor-mask"))}")`,
+                  maskMode: "luminance",
+                  maskSize: "100% 100%",
+                }}
+              />
+            )}
+            {hasOverlaySvg && (
+              <svg
+                className="pointer-events-none absolute"
+                viewBox={`0 0 ${page.width} ${page.height}`}
+                style={{ left: placed.left, top: top + y * zoom, width: page.width * zoom, height: page.height * zoom }}
+                aria-hidden
+              >
+                {showRegions &&
+                  page.regions
+                    .filter((r) => r.kind === REGION_KIND.bubble || r.kind === REGION_KIND.panel)
+                    .map((region) => (
+                      <polygon
+                        key={region.id}
+                        className={cn(
+                          "fill-none [vector-effect:non-scaling-stroke] stroke-1",
+                          region.kind === REGION_KIND.bubble ? "[stroke:var(--overlay-balloon)] [stroke-dasharray:5_4]" : "[stroke:var(--overlay-panel)] [stroke-dasharray:2_4]",
+                        )}
+                        points={region.polygon.map((p) => `${p.x},${p.y}`).join(" ")}
+                      />
+                    ))}
+                {showBlocks &&
+                  page.blocks.map((block) =>
+                    block.frame.length >= 3 ? (
+                      <polygon
+                        key={block.layerId}
+                        className={regionClass({
+                          selected: false,
+                          user: block.translationOrigin === "user" || block.sourceOrigin === "user" || !block.regionId,
+                          hidden: !block.visible,
+                        })}
+                        points={block.frame.map((p) => `${p.x},${p.y}`).join(" ")}
+                      />
+                    ) : null,
+                  )}
+              </svg>
             )}
           </Fragment>
         );
@@ -1946,6 +2182,240 @@ const StripPages = memo(function StripPages({
     </>
   );
 });
+
+/** Floating bar for visual cut-line adjustment on a webtoon strip. */
+function CutToolbar({
+  chapterName,
+  sliceCount,
+  cutCount,
+  adding,
+  dirty,
+  applying,
+  disabled,
+  onToggleAdd,
+  onAuto,
+  onReset,
+  onCancel,
+  onApply,
+}: {
+  chapterName: string;
+  sliceCount: number;
+  cutCount: number;
+  adding: boolean;
+  dirty: boolean;
+  applying: boolean;
+  disabled: boolean;
+  onToggleAdd: () => void;
+  onAuto: () => void;
+  onReset: () => void;
+  onCancel: () => void;
+  onApply: () => void;
+}) {
+  return (
+    <div
+      className="absolute top-3 left-1/2 z-30 flex max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-1.5 overflow-x-auto whitespace-nowrap rounded-card bg-surface-over px-2.5 py-1.5 text-xs shadow-overlay [scrollbar-width:none]"
+      role="toolbar"
+      aria-label={`Adjust cut lines for ${chapterName}`}
+    >
+      <span className="inline-flex items-center gap-1.5 pr-1 font-medium text-fg">
+        <Scissors size={14} className="text-brand" />
+        <span className="tabular-nums">
+          {sliceCount} {sliceCount === 1 ? "slice" : "slices"}
+        </span>
+        <span className="text-fg-3 tabular-nums">({cutCount} {cutCount === 1 ? "cut" : "cuts"})</span>
+      </span>
+      <span className="h-4 w-px bg-line-soft" aria-hidden />
+      <Button
+        variant={adding ? "default" : "ghost"}
+        size="xs"
+        aria-pressed={adding}
+        disabled={applying || disabled}
+        title={adding ? "Click on the strip to place a new cut (Esc to stop)" : "Click on the strip (or double-click anywhere) to add a cut line"}
+        onClick={onToggleAdd}
+      >
+        <Plus size={13} /> Add cut
+      </Button>
+      <Button
+        variant="ghost"
+        size="xs"
+        disabled={applying || disabled}
+        title="Run SmartStitch automatic cut detection on this chapter"
+        onClick={onAuto}
+      >
+        <Sparkles size={13} /> Auto
+      </Button>
+      <Button variant="ghost" size="xs" disabled={!dirty || applying} title="Reset cuts to current slice boundaries" onClick={onReset}>
+        <RotateCcw size={13} /> Reset
+      </Button>
+      <span className="h-4 w-px bg-line-soft" aria-hidden />
+      <Button variant="ghost" size="xs" disabled={applying} onClick={onCancel}>
+        Cancel
+      </Button>
+      <Button variant="default" size="xs" disabled={!dirty || applying || disabled} onClick={onApply}>
+        {applying ? <LoaderCircle size={13} className="animate-spin motion-reduce:animate-none" /> : <Check size={13} />} Apply cuts
+      </Button>
+    </div>
+  );
+}
+
+/** Interactive horizontal cut guides overlaid on the stitched strip: drag up/down, double-click or
+ * click in Add-cut mode to insert a cut, or click the delete handle on any cut to merge slices. */
+function CutOverlay({
+  strip,
+  cuts,
+  adding,
+  zoom,
+  left,
+  top,
+  onMove,
+  onAdd,
+  onRemove,
+}: {
+  strip: Strip;
+  cuts: number[];
+  adding: boolean;
+  zoom: number;
+  left: number;
+  top: number;
+  onMove: (index: number, y: number) => void;
+  onAdd: (y: number) => void;
+  onRemove: (index: number) => void;
+}) {
+  const container = useRef<HTMLDivElement>(null);
+  const [dragging, setDragging] = useState<{ index: number; startClientY: number; startY: number } | null>(null);
+  const [hoverY, setHoverY] = useState<number | null>(null);
+  const bands = useMemo(() => slicesFromCuts(cuts, strip.height), [cuts, strip.height]);
+
+  const toStripY = (clientY: number) => {
+    const rect = container.current?.getBoundingClientRect();
+    if (!rect) return 0;
+    return (clientY - rect.top) / zoom;
+  };
+
+  return (
+    <div
+      ref={container}
+      className={cn("absolute z-20 select-none", adding ? "cursor-crosshair" : "")}
+      style={{ left, top, width: strip.width * zoom, height: strip.height * zoom }}
+      onPointerMove={(event) => {
+        if (dragging) {
+          onMove(dragging.index, dragging.startY + (event.clientY - dragging.startClientY) / zoom);
+        } else if (adding) {
+          setHoverY(Math.round(clamp(toStripY(event.clientY), 0, strip.height)));
+        }
+      }}
+      onPointerUp={() => setDragging(null)}
+      onPointerCancel={() => setDragging(null)}
+      onPointerLeave={() => {
+        if (!dragging) setHoverY(null);
+      }}
+      onClick={(event) => {
+        if (!adding) return;
+        event.stopPropagation();
+        onAdd(toStripY(event.clientY));
+      }}
+      onDoubleClick={(event) => {
+        if (adding) return;
+        event.stopPropagation();
+        onAdd(toStripY(event.clientY));
+      }}
+    >
+      {/* Subtle slice dimension labels in the top-left corner of each resulting band. */}
+      {bands.map((band, index) => (
+        <div
+          key={`${band.top}-${band.bottom}`}
+          className="pointer-events-none absolute left-2 rounded-pill bg-surface-over/90 px-2 py-0.5 text-[11px] font-medium tabular-nums text-fg-2 shadow-raised"
+          style={{ top: band.top * zoom + (index === 0 ? 8 : 20) }}
+        >
+          Slice {index + 1} · {Math.round(strip.width)} × {band.height} px
+        </div>
+      ))}
+
+      {/* Preview line while placing a new cut. */}
+      {adding && hoverY !== null && (
+        <div className="pointer-events-none absolute inset-x-0" style={{ top: hoverY * zoom }}>
+          <div className="h-[2px] w-full border-t-2 border-dashed border-brand opacity-80" />
+          <span className="absolute -top-3 left-1/2 -translate-x-1/2 rounded-pill bg-brand px-2 py-0.5 text-[11px] font-medium tabular-nums text-[var(--on-brand)] shadow-floating">
+            + Add cut at {hoverY} px
+          </span>
+        </div>
+      )}
+
+      {/* Draggable horizontal cut handles. */}
+      {cuts.map((y, index) => {
+        const active = dragging?.index === index;
+        return (
+          <div
+            key={index}
+            className="group absolute inset-x-0 -translate-y-1/2 touch-none"
+            style={{ top: y * zoom, height: 22 }}
+            onClick={(event) => event.stopPropagation()}
+            onDoubleClick={(event) => event.stopPropagation()}
+          >
+            <div
+              role="slider"
+              tabIndex={0}
+              aria-label={`Cut line ${index + 1} at ${y} px`}
+              aria-orientation="vertical"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(strip.height)}
+              aria-valuenow={y}
+              className="flex h-full w-full cursor-ns-resize items-center outline-none"
+              onPointerDown={(event) => {
+                if (event.button !== 0 || adding) return;
+                event.preventDefault();
+                event.stopPropagation();
+                event.currentTarget.setPointerCapture(event.pointerId);
+                setDragging({ index, startClientY: event.clientY, startY: y });
+              }}
+              onKeyDown={(event) => {
+                const step = event.shiftKey ? 50 : 10;
+                if (event.key === "ArrowUp") {
+                  event.preventDefault();
+                  onMove(index, y - step);
+                } else if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  onMove(index, y + step);
+                } else if (event.key === "Delete" || event.key === "Backspace") {
+                  event.preventDefault();
+                  onRemove(index);
+                }
+              }}
+            >
+              <div
+                className={cn(
+                  "h-[2px] w-full shadow-[0_0_0_1px_rgba(255,255,255,0.75)] transition-colors",
+                  active ? "bg-brand" : "bg-brand/85 group-hover:bg-brand",
+                )}
+              />
+              <span
+                className={cn(
+                  "pointer-events-none absolute left-2 inline-flex items-center gap-1 rounded-pill px-2 py-0.5 text-[11px] font-medium tabular-nums shadow-floating",
+                  active ? "bg-brand text-[var(--on-brand)]" : "bg-surface-over text-fg group-hover:bg-brand group-hover:text-[var(--on-brand)]",
+                )}
+              >
+                <GripHorizontal size={12} /> Cut {index + 1} · {y} px
+              </span>
+            </div>
+            <button
+              type="button"
+              className="absolute top-1/2 right-2 inline-flex h-5 w-5 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full bg-surface-over text-fg-2 shadow-floating hover:bg-danger hover:text-white focus-visible:shadow-focus focus-visible:outline-none"
+              title="Remove cut (merge adjacent slices)"
+              aria-label={`Remove cut ${index + 1}`}
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                onRemove(index);
+              }}
+            >
+              <Trash2 size={11} />
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 // Marching ants: black dashes over white, legible on any artwork, in screen pixels at any zoom.
 function Marquee({ points, busy }: { points: Pt[]; busy?: boolean }) {

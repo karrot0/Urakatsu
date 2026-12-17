@@ -33,6 +33,7 @@ import {
   EyeOff,
   FileDown,
   FolderUp,
+  GalleryVertical,
   GripVertical,
   ImagePlus,
   Link2,
@@ -52,7 +53,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type HTMLAttri
 
 import { Button } from "@/components/ui/button";
 import { cn } from "cn";
-import { assetHref, assetVersion, describeError, exportChapters, exportPage, exportPagePsd, IMAGE_FORMATS, saveBlob, type ChapterFormat, type ImageFormat } from "../api/client";
+import { assetHref, assetVersion, chapterThumbnailHref, describeError, exportChapters, exportPage, exportPagePsd, IMAGE_FORMATS, saveBlob, type ChapterFormat, type ImageFormat } from "../api/client";
 import { PAGE_ACCEPT } from "../api/imports";
 import { chapterNumber, sources, type LinkView, type LinkedChapter } from "../api/sources";
 import type { Page, Project } from "../gen/urakatsu/v1/urakatsu_pb";
@@ -803,7 +804,16 @@ function ChapterItem({
   const complete = items.length > 0 && items.every((id) => pageComplete(pages.get(id)!));
 
   const webtoon = ws.project?.format?.kind === "webtoon";
+  const [showSlices, setShowSlices] = useState(false);
   const [restitching, setRestitching] = useState(false);
+  const chapterPages = useMemo(() => items.map((id) => pages.get(id)!), [items, pages]);
+  const stripWidth = useMemo(() => (chapterPages.length ? Math.round(Math.max(...chapterPages.map((p) => p.width))) : 0), [chapterPages]);
+  const stripHeight = useMemo(() => Math.round(chapterPages.reduce((sum, p) => sum + p.height, 0)), [chapterPages]);
+  const thumbVersion = useMemo(
+    () => chapterPages.slice(0, 4).map((p) => assetVersion(p, "source")).join("-"),
+    [chapterPages],
+  );
+  const activeChapter = !!ws.pageId && items.includes(ws.pageId);
   /** Joins the chapter's pages and cuts them again; work done on the old pages goes with them. */
   const restitch = async () => {
     const worked = items.filter((id) => STAGES.some((stage) => stageDone(pages.get(id)!, stage))).length;
@@ -823,7 +833,17 @@ function ChapterItem({
   const select = (event: ReactMouseEvent<HTMLDivElement>) => {
     if ((event.target as HTMLElement).closest("button, input")) return;
     const add = event.ctrlKey || event.metaKey;
-    ws.selectChapter(chapter.id, event.shiftKey ? (add ? "add-range" : "range") : add ? "toggle" : "replace");
+    const mode = event.shiftKey ? (add ? "add-range" : "range") : add ? "toggle" : "replace";
+    ws.selectChapter(chapter.id, mode);
+    if (webtoon && mode === "replace" && items.length > 0 && !activeChapter) {
+      ws.selectPage(items[0]);
+    }
+  };
+
+  const openCutEditor = () => {
+    if (items.length === 0) return;
+    if (!activeChapter) ws.selectPage(items[0]);
+    ws.setAdjustingCuts(true);
   };
 
   const [exporting, setExporting] = useState<string>();
@@ -945,28 +965,79 @@ function ChapterItem({
         aria-hidden={!open}
       >
         <div className="min-h-0 overflow-hidden">
-          <SortableContext items={sortableIds} strategy={verticalListSortingStrategy}>
-            <div className="flex flex-col gap-0.5 pt-0.5 pb-1 pl-4" role="list">
-              {items.map((id, index) => (
-                <PageItem
-                  key={id}
-                  page={pages.get(id)!}
-                  number={index + 1}
-                  disabled={disabled}
-                  projectId={ws.project!.id}
-                  active={ws.pageId === id}
-                  selectionCount={selection.includes(id) ? selection.length : 0}
-                  activeStage={running?.page === id ? running.stage : undefined}
-                  live={live}
-                />
-              ))}
-              {items.length === 0 && (
-                <div className="px-2 py-1 text-xs text-fg-3">
-                  No pages in this chapter. <button className="cursor-pointer p-0 text-brand" onClick={onAddPages}>Add pages</button>
-                </div>
+          {webtoon && items.length > 0 ? (
+            <div className="flex flex-col gap-1 pt-1 pb-1.5 pl-4">
+              <WebtoonChapterCard
+                projectId={ws.project!.id}
+                chapterId={chapter.id}
+                chapterName={name}
+                pages={chapterPages}
+                width={stripWidth}
+                height={stripHeight}
+                thumbVersion={thumbVersion}
+                active={activeChapter}
+                runningStage={running && items.includes(running.page) ? running.stage : undefined}
+                disabled={disabled || restitching}
+                onOpen={() => {
+                  if (!activeChapter && items[0]) ws.selectPage(items[0]);
+                }}
+                onAdjustCuts={openCutEditor}
+              />
+              <button
+                type="button"
+                className="flex h-6 w-full cursor-pointer items-center gap-1 rounded-control px-1.5 text-left text-xs text-fg-3 transition-colors hover:bg-hover hover:text-fg focus-visible:shadow-focus focus-visible:outline-none"
+                aria-expanded={showSlices}
+                onClick={() => setShowSlices((v) => !v)}
+              >
+                <ChevronRight size={12} className={cn("transition-transform duration-150 ease-settle", showSlices && "rotate-90")} />
+                <span>
+                  Slices ({items.length})
+                </span>
+              </button>
+              {showSlices && (
+                <SortableContext items={sortableIds} strategy={verticalListSortingStrategy}>
+                  <div className="flex flex-col gap-0.5 pl-1" role="list">
+                    {items.map((id, index) => (
+                      <PageItem
+                        key={id}
+                        page={pages.get(id)!}
+                        number={index + 1}
+                        disabled={disabled}
+                        projectId={ws.project!.id}
+                        active={ws.pageId === id}
+                        selectionCount={selection.includes(id) ? selection.length : 0}
+                        activeStage={running?.page === id ? running.stage : undefined}
+                        live={live}
+                      />
+                    ))}
+                  </div>
+                </SortableContext>
               )}
             </div>
-          </SortableContext>
+          ) : (
+            <SortableContext items={sortableIds} strategy={verticalListSortingStrategy}>
+              <div className="flex flex-col gap-0.5 pt-0.5 pb-1 pl-4" role="list">
+                {items.map((id, index) => (
+                  <PageItem
+                    key={id}
+                    page={pages.get(id)!}
+                    number={index + 1}
+                    disabled={disabled}
+                    projectId={ws.project!.id}
+                    active={ws.pageId === id}
+                    selectionCount={selection.includes(id) ? selection.length : 0}
+                    activeStage={running?.page === id ? running.stage : undefined}
+                    live={live}
+                  />
+                ))}
+                {items.length === 0 && (
+                  <div className="px-2 py-1 text-xs text-fg-3">
+                    No pages in this chapter. <button className="cursor-pointer p-0 text-brand" onClick={onAddPages}>Add pages</button>
+                  </div>
+                )}
+              </div>
+            </SortableContext>
+          )}
         </div>
       </div>
     </div>
@@ -1315,6 +1386,119 @@ function PageRowView({
           />
         ))}
       </span>
+    </div>
+  );
+}
+
+/** Stitched chapter preview card shown by default inside webtoon chapters in the sidebar. */
+function WebtoonChapterCard({
+  projectId,
+  chapterId,
+  chapterName,
+  pages,
+  width,
+  height,
+  thumbVersion,
+  active,
+  runningStage,
+  disabled,
+  onOpen,
+  onAdjustCuts,
+}: {
+  projectId: string;
+  chapterId: string;
+  chapterName: string;
+  pages: Page[];
+  width: number;
+  height: number;
+  thumbVersion: string;
+  active: boolean;
+  runningStage?: string;
+  disabled: boolean;
+  onOpen: () => void;
+  onAdjustCuts: () => void;
+}) {
+  const thumb = chapterThumbnailHref(projectId, chapterId, thumbVersion);
+  const translated = pages.filter(pageComplete).length;
+  const stageCounts = STAGES.map((stage) => ({
+    stage,
+    done: pages.filter((p) => stageDone(p, stage)).length,
+  }));
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      aria-current={active ? "true" : undefined}
+      aria-label={`Open stitched strip for ${chapterName}`}
+      className={cn(
+        "flex cursor-pointer items-stretch gap-2.5 rounded-control p-1.5 text-left transition-colors duration-[20ms] ease-in outline-none select-none focus-visible:shadow-focus",
+        active ? "bg-selected shadow-[inset_0_0_0_1px_var(--border-soft)]" : "bg-surface/60 hover:bg-hover",
+      )}
+      onClick={onOpen}
+      onKeyDown={(event) => {
+        if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+          event.preventDefault();
+          onOpen();
+        }
+      }}
+    >
+      <img
+        className="h-20 w-10 flex-none rounded-pill bg-surface-fill object-cover object-top shadow-[0_0_0_1px_var(--border-soft)]"
+        src={thumb}
+        alt=""
+        loading="lazy"
+        decoding="async"
+        draggable={false}
+      />
+      <div className="flex min-w-0 flex-1 flex-col justify-between py-0.5">
+        <div className="flex flex-col gap-0.5">
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-fg">
+            <GalleryVertical size={12} className="flex-none text-brand" />
+            <span className="truncate">Stitched strip</span>
+          </span>
+          <span className="truncate text-[11px] tabular-nums text-fg-3">
+            {width} × {height} px · {pages.length} {pages.length === 1 ? "slice" : "slices"}
+          </span>
+        </div>
+        <div className="flex items-center justify-between gap-1.5">
+          <span
+            className="inline-flex items-center gap-1"
+            title={stageCounts.map(({ stage, done }) => `${stage}: ${done}/${pages.length}`).join("\n")}
+          >
+            {stageCounts.map(({ stage, done }) => (
+              <i
+                key={stage}
+                className={cn(
+                  "h-1.5 w-1.5 rounded-full",
+                  runningStage === stage
+                    ? "animate-[soft-pulse_1s_ease-in-out_infinite_alternate] bg-brand"
+                    : done === pages.length
+                      ? "bg-success"
+                      : done > 0
+                        ? "bg-brand/60"
+                        : "bg-line-strong",
+                )}
+              />
+            ))}
+            <span className="ml-0.5 text-[11px] tabular-nums text-fg-3">
+              {translated === pages.length ? "Done" : `${translated}/${pages.length}`}
+            </span>
+          </span>
+          <button
+            type="button"
+            disabled={disabled}
+            className="inline-flex h-5 cursor-pointer items-center gap-1 rounded-pill bg-surface px-1.5 text-[11px] font-medium text-fg-2 shadow-[0_0_0_1px_var(--border-soft)] transition-colors hover:bg-hover hover:text-fg disabled:opacity-40"
+            title="Adjust stitch cut lines visually on the canvas"
+            onClick={(event) => {
+              event.stopPropagation();
+              onAdjustCuts();
+            }}
+          >
+            <Scissors size={11} /> Cuts
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

@@ -55,6 +55,8 @@ DETECT_ROUNDS = 4
 AVOID_PADDING = 8
 # Detection labels a cut may cross: panels span most of the strip.
 CUTTABLE_LABELS = frozenset({"panel"})
+# Horizontal row chunk size for streaming row_activity() so long strips stay bounded in RAM.
+ACTIVITY_CHUNK_ROWS = 2048
 
 Format = Literal["manga", "webtoon"]
 
@@ -122,16 +124,28 @@ def target_height(settings: StitchSettings, width: int) -> int:
 
 def row_activity(strip: Image.Image, settings: StitchSettings) -> tuple[np.ndarray, np.ndarray]:
     """Per row: whether it may be cut (``quiet``), and how many neighbour differences break the
-    threshold (``busy``, to pick the least harmful row when nothing is quiet)."""
-    gray = np.asarray(strip.convert("L"), dtype=np.int16)
-    margin = min(settings.margin, max(0, (gray.shape[1] - 2) // 2))
-    if margin:
-        gray = gray[:, margin : gray.shape[1] - margin]
+    threshold (``busy``, to pick the least harmful row when nothing is quiet).
+
+    Processes the strip in horizontal chunks so long chapters do not materialize a full-strip
+    grayscale int16 array in memory all at once.
+    """
+    height = strip.height
+    width = strip.width
+    margin = min(settings.margin, max(0, (width - 2) // 2))
+    active_width = width - 2 * margin
+    if height == 0 or active_width < 2:
+        busy = np.zeros(height, dtype=np.int32)
+        return np.ones(height, dtype=bool), busy
     threshold = int(255 * (1 - settings.sensitivity / 100))
-    if gray.shape[1] < 2:
-        busy = np.zeros(gray.shape[0], dtype=np.int32)
-    else:
-        busy = (np.abs(np.diff(gray, axis=1)) > threshold).sum(axis=1, dtype=np.int32)
+    busy = np.empty(height, dtype=np.int32)
+    left, right = margin, width - margin
+    for y0 in range(0, height, ACTIVITY_CHUNK_ROWS):
+        y1 = min(height, y0 + ACTIVITY_CHUNK_ROWS)
+        band = strip.crop((left, y0, right, y1))
+        if band.mode != "L":
+            band = band.convert("L")
+        gray = np.asarray(band, dtype=np.int16)
+        busy[y0:y1] = (np.abs(np.diff(gray, axis=1)) > threshold).sum(axis=1, dtype=np.int32)
     return busy == 0, busy
 
 
@@ -220,6 +234,12 @@ def find_cuts(
     return cuts
 
 
+def normalize_cuts(height: int, cuts: Sequence[int]) -> list[int]:
+    """Sanitizes user-supplied interior cut rows into ``[0, ..., height]``."""
+    interior = sorted({int(round(cut)) for cut in cuts if 0 < int(round(cut)) < height})
+    return [0, *interior, height]
+
+
 def slice_strip(strip: Image.Image, cuts: Sequence[int]) -> list[Image.Image]:
     return [strip.crop((0, top, strip.width, bottom)) for top, bottom in zip(cuts, cuts[1:]) if bottom > top]
 
@@ -252,28 +272,35 @@ def restitch(
     settings: StitchSettings | None = None,
     avoid: Sequence[Iterable[tuple[float, float]]] = (),
     detect: Optional[Detector] = None,
+    *,
+    avoid_strip: Iterable[tuple[float, float]] = (),
+    cuts: Optional[Sequence[int]] = None,
 ) -> list[Image.Image]:
-    """Joins ``images`` and cuts the strip again at quiet rows.
+    """Joins ``images`` and cuts the strip again at quiet rows (or at explicit ``cuts``).
 
     ``avoid`` gives, per image, bands in that image's rows that must not be cut (text the
-    project already detected on it). ``detect`` runs detection over the strip; with
-    ``settings.detect`` its findings are avoided too.
+    project already detected on it). ``avoid_strip`` gives bands already in stitched-strip
+    coordinates. ``detect`` runs detection over the strip; with ``settings.detect`` its
+    findings are avoided too. When ``cuts`` is provided, the strip is sliced at those exact
+    interior Y rows without running SmartStitch or detection.
     """
     settings = settings or StitchSettings()
     width = common_width(image.size for image in images)
     strip = stitch(images, width)
-    bands: list[tuple[float, float]] = []
+    if cuts is not None:
+        return slice_strip(strip, normalize_cuts(strip.height, cuts))
+    bands: list[tuple[float, float]] = [(y0 - AVOID_PADDING, y1 + AVOID_PADDING) for y0, y1 in avoid_strip]
     top = 0
     for index, image in enumerate(images):
         scale = width / image.width
         for y0, y1 in avoid[index] if index < len(avoid) else ():
             bands.append((top + y0 * scale - AVOID_PADDING, top + y1 * scale + AVOID_PADDING))
         top += scaled_height(image.size, width)
-    cuts = find_cuts(strip, settings, bands)
+    chosen = find_cuts(strip, settings, bands)
     if detect is not None and settings.detect:
         seen: list[tuple[int, int]] = []  # rows detection has settled
         for _ in range(DETECT_ROUNDS):
-            unseen = [cut for cut in cuts[1:-1] if not any(low <= cut <= high for low, high in seen)]
+            unseen = [cut for cut in chosen[1:-1] if not any(low <= cut <= high for low, high in seen)]
             if not unseen:
                 break
             tiles = [tile_around(strip, cut) for cut in unseen]
@@ -281,5 +308,5 @@ def restitch(
             for top, tile in tiles:
                 margin = int(tile.height * TILE_TRUST)
                 seen.append((top + margin if top else 0, top + tile.height - margin if top + tile.height < strip.height else strip.height))
-            cuts = find_cuts(strip, settings, bands)
-    return slice_strip(strip, cuts)
+            chosen = find_cuts(strip, settings, bands)
+    return slice_strip(strip, chosen)

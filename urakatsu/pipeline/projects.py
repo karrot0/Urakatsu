@@ -29,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 from PIL import Image
 
@@ -37,7 +37,7 @@ from urakatsu.core import codecs, files
 from urakatsu.core.config import home
 from urakatsu.core.errors import ProjectBusy
 from urakatsu.core.results import LayoutDetections
-from urakatsu.pipeline.stitch import Detector, ProjectFormat, restitch
+from urakatsu.pipeline.stitch import Detector, ProjectFormat, common_width, restitch, scaled_height
 from urakatsu.scene import At, AssetInput, AssetMetadata, Chapter, Chapters, Edit, Geometry, Page, Region, RemovePolicy, Session, Snapshot
 from urakatsu.scene.components import RegionKinds
 
@@ -68,7 +68,16 @@ def chapters_of(snapshot: Snapshot) -> list[Chapter]:
     if stored is None:
         chapters = [Chapter(id=DEFAULT_CHAPTER_ID, name="Chapter 1")]
     else:
-        chapters = [Chapter(id=ch.id, name=ch.name, remote=ch.remote, pages=[p for p in ch.pages if p in present]) for ch in stored.chapters]
+        chapters = [
+            Chapter(
+                id=ch.id,
+                name=ch.name,
+                remote=ch.remote,
+                pages=[p for p in ch.pages if p in present],
+                raw_sources=list(ch.raw_sources),
+            )
+            for ch in stored.chapters
+        ]
     listed = {page for chapter in chapters for page in chapter.pages}
     orphans = [page for page in pages if page not in listed]
     if orphans:
@@ -263,29 +272,82 @@ class ProjectStore:
         chapters = chapters_of(snapshot)
         names = {chapter.id: chapter.name for chapter in chapters}
         remotes = {chapter.id: chapter.remote for chapter in chapters}
+        raw_sources = {chapter.id: list(chapter.raw_sources) for chapter in chapters}
+        old_pages = {chapter.id: list(chapter.pages) for chapter in chapters}
         if sorted(cid for cid, _ in layout) != sorted(names):
             raise ValueError("arrangement must list every chapter exactly once")
         pages = [page for _, chapter_pages in layout for page in chapter_pages]
         if len(pages) != len(set(pages)) or set(pages) != set(snapshot.pages()):
             raise ValueError("arrangement must list every page exactly once")
         edit = snapshot.edit()
-        write_chapters(edit, [Chapter(id=cid, name=names[cid], remote=remotes[cid], pages=list(chapter_pages)) for cid, chapter_pages in layout])
+        write_chapters(
+            edit,
+            [
+                Chapter(
+                    id=cid,
+                    name=names[cid],
+                    remote=remotes[cid],
+                    pages=list(chapter_pages),
+                    # Keep raw sources only when the chapter's page membership/order did not change.
+                    raw_sources=raw_sources[cid] if list(chapter_pages) == old_pages[cid] else [],
+                )
+                for cid, chapter_pages in layout
+            ],
+        )
         session.commit(edit.finish())
         self.touch(project_id)
 
-    def restitch_chapter(self, project_id: str, chapter_id: str) -> None:
-        """Joins the chapter's source images and cuts them again where no text or art is cut,
-        replacing its pages in one undoable commit. Page work (text, cleanup) is discarded:
-        it belonged to the old cuts. Text the pages already had detected is never cut."""
+    def restitch_chapter(
+        self,
+        project_id: str,
+        chapter_id: str,
+        cuts: Optional[Sequence[int]] = None,
+        strip_height: Optional[int] = None,
+    ) -> None:
+        """Joins the chapter's source images and cuts them again where no text or art is cut
+        (or at explicit ``cuts``), replacing its pages in one undoable commit.
+
+        Original pre-stitch source blobs are preserved in ``chapter.raw_sources`` so repeated
+        restitches and manual cut adjustments never suffer generational lossy re-encoding.
+        Page work (text, cleanup) is discarded: it belonged to the old cuts. Text the pages
+        already had detected is never cut during automatic restitching."""
         session = self.session(project_id)
         snapshot = session.snapshot()
         chapter = _find(chapters_of(snapshot), chapter_id)
         if not chapter.pages:
             raise ValueError(f"{chapter.name} has no pages to restitch")
-        images = [_source_image(snapshot, page) for page in chapter.pages]
-        avoid = [_text_bands(snapshot, page) for page in chapter.pages]
-        lossless = all(snapshot.asset(page, "source").media_type == "image/png" for page in chapter.pages)
-        slices = restitch(images, self.format(project_id).stitch, avoid, self.detector)
+
+        raw_blobs, raw_images = _chapter_raw_images(snapshot, chapter)
+        lossless = all(image.format == "PNG" for image in raw_images)
+        images = [_upright(image) for image in raw_images]
+        width = common_width(image.size for image in images)
+        total_height = sum(scaled_height(image.size, width) for image in images)
+
+        mapped_cuts: Optional[list[int]] = None
+        if cuts is not None:
+            if strip_height and strip_height > 0 and strip_height != total_height:
+                scale = total_height / strip_height
+                mapped_cuts = [round(cut * scale) for cut in cuts]
+            else:
+                mapped_cuts = [int(round(cut)) for cut in cuts]
+
+        avoid_strip: list[tuple[float, float]] = []
+        if mapped_cuts is None:
+            top = 0.0
+            for page_id in chapter.pages:
+                page = snapshot.page(page_id)
+                scale = width / page.width if page.width > 0 else 1.0
+                for y0, y1 in _text_bands(snapshot, page_id):
+                    avoid_strip.append((top + y0 * scale, top + y1 * scale))
+                top += page.height * scale
+
+        slices = restitch(
+            images,
+            self.format(project_id).stitch,
+            detect=self.detector if mapped_cuts is None else None,
+            avoid_strip=avoid_strip,
+            cuts=mapped_cuts,
+        )
         encoded = _encode_slices(slices, lossless, self.lossless_pages)
 
         snapshot = session.snapshot()
@@ -296,10 +358,11 @@ class ProjectStore:
         edit = snapshot.edit()
         for page in target.pages:
             edit.remove_entity(page, RemovePolicy.CASCADE)
-        width = len(str(len(encoded)))
+        pad = len(str(len(encoded)))
         target.pages = [
-            _add_page(edit, f"{number:0{width}d}", data, media_type, w, h) for number, (data, media_type, w, h) in enumerate(encoded, start=1)
+            _add_page(edit, f"{number:0{pad}d}", data, media_type, w, h) for number, (data, media_type, w, h) in enumerate(encoded, start=1)
         ]
+        target.raw_sources = raw_blobs
         write_chapters(edit, chapters)
         session.commit(edit.finish())
         self.touch(project_id)
@@ -318,6 +381,8 @@ class ProjectStore:
         chapters = chapters_of(snapshot)
         gone = set(doomed)
         for chapter in chapters:
+            if any(page in gone for page in chapter.pages):
+                chapter.raw_sources = []
             chapter.pages[:] = [page for page in chapter.pages if page not in gone]
         edit = snapshot.edit()
         for page_id in doomed:
@@ -340,6 +405,13 @@ class ProjectStore:
         images = [(page_id, *_normalize(data, self.lossless_pages)) for page_id, data in sources]
         session = self.session(project_id)
         snapshot = session.snapshot()
+        swapped = {page_id for page_id, _ in sources}
+        chapters = chapters_of(snapshot)
+        clear_raw = False
+        for chapter in chapters:
+            if chapter.raw_sources and any(pid in swapped for pid in chapter.pages):
+                chapter.raw_sources = []
+                clear_raw = True
         edit = snapshot.edit()
         for page_id, data, media_type, width, height in images:
             page = snapshot.page(page_id)
@@ -357,6 +429,8 @@ class ProjectStore:
                             edit.resample_asset(entity, role, resample_glyph_asset(snapshot.blobs.read(asset.blob), asset.metadata, old, (width, height)))
                         elif (asset.metadata.width, asset.metadata.height) == old:
                             edit.resample_asset(entity, role, _resampled(snapshot.blobs.read(asset.blob), asset.metadata, (width, height)))
+        if clear_raw:
+            write_chapters(edit, chapters)
         session.commit(edit.finish())
         self.touch(project_id)
         return [page_id for page_id, _ in sources]
@@ -402,11 +476,18 @@ class ProjectStore:
         A project that never stored chapters loses its empty implicit "Chapter 1".
         In a webtoon project the pages are restitched first.
         """
-        decoded = self._prepare(project_id, pages, self.format(project_id).kind == "webtoon")
+        webtoon = self.format(project_id).kind == "webtoon"
+        decoded = self._prepare(project_id, pages, webtoon)
         session = self.session(project_id)
+        raw_blobs = [session.blobs.write(data) for _, data in pages] if webtoon and pages else []
         snapshot = session.snapshot()
         chapters = chapters_of(snapshot) if snapshot.project_component(Chapters) is not None or snapshot.pages() else []
-        chapter = Chapter(id=uuid.uuid4().hex[:12], name=name.strip() or f"Chapter {len(chapters) + 1}", remote=remote)
+        chapter = Chapter(
+            id=uuid.uuid4().hex[:12],
+            name=name.strip() or f"Chapter {len(chapters) + 1}",
+            remote=remote,
+            raw_sources=raw_blobs,
+        )
         edit = snapshot.edit()
         chapter.pages = [_add_page(edit, label, data, media_type, width, height) for label, data, media_type, width, height in decoded]
         position = len(chapters) if place is None else max(0, min(place(chapters), len(chapters)))
@@ -424,34 +505,88 @@ class ProjectStore:
         chapter_id: Optional[str] = None,
     ) -> list[str]:
         """Adds new ``chapters`` (name, pages) and ``loose`` pages in one undoable commit and returns
-        the new pages' ids in project order: an archive or folder import (``imports.gather``).
+        the new pages' ids in project order: an archive, folder, or batch upload (``imports.gather``).
 
         The pages go to ``chapter_id`` (default: the last chapter), the *target*: loose pages join
         its end and the chapters follow it in the order given. An empty target is filled rather than
         left behind: by the loose pages, else by the first chapter, which also gives it its name
         unless the user named it (any name other than the default ``Chapter N``). In a webtoon
-        project each new chapter is restitched; loose pages are added as they are.
+        project each new chapter and any loose upload batch is restitched atomically; if the target
+        chapter already has unworked pages, existing and incoming raw sources are stitched together
+        seamlessly, while already-worked chapters keep their earlier pages untouched and append the
+        restitched incoming batch.
         """
         webtoon = self.format(project_id).kind == "webtoon"
-        prepared = [(name, self._prepare(project_id, pages, webtoon)) for name, pages in chapters if pages]
-        added = self._prepare(project_id, list(loose), restitched=False)
-        if not prepared and not added:
-            raise ValueError("found no images to import")
         session = self.session(project_id)
+        prepared = [
+            (name, self._prepare(project_id, pages, webtoon), [session.blobs.write(data) for _, data in pages] if webtoon else [])
+            for name, pages in chapters
+            if pages
+        ]
+        loose_list = list(loose)
+        if not prepared and not loose_list:
+            raise ValueError("found no images to import")
+
         snapshot = session.snapshot()
         current = chapters_of(snapshot)
         target = _find(current, chapter_id) if chapter_id else current[-1]
+
+        added: list[tuple[str, bytes, str, int, int]] = []
+        loose_raw_blobs: list[str] = []
+        replace_target = False
+        target_pages_before = list(target.pages)
+
+        if loose_list:
+            if webtoon:
+                if not target.pages:
+                    added = self._prepare(project_id, loose_list, restitched=True)
+                    loose_raw_blobs = [session.blobs.write(data) for _, data in loose_list]
+                elif not _chapter_has_work(snapshot, target):
+                    existing_blobs, existing_images = _chapter_raw_images(snapshot, target)
+                    incoming_images = [_open_import_image(label, data) for label, data in loose_list]
+                    all_raw = existing_images + incoming_images
+                    lossless = all(image.format == "PNG" for image in all_raw)
+                    slices = restitch([_upright(image) for image in all_raw], self.format(project_id).stitch, detect=_lenient(self.detector))
+                    pad = len(str(len(slices)))
+                    added = [
+                        (f"{number:0{pad}d}", data, media_type, w, h)
+                        for number, (data, media_type, w, h) in enumerate(_encode_slices(slices, lossless, self.lossless_pages), start=1)
+                    ]
+                    loose_raw_blobs = existing_blobs + [session.blobs.write(data) for _, data in loose_list]
+                    replace_target = True
+                else:
+                    existing_blobs, _ = _chapter_raw_images(snapshot, target)
+                    added = self._prepare(project_id, loose_list, restitched=True)
+                    loose_raw_blobs = existing_blobs + [session.blobs.write(data) for _, data in loose_list]
+            else:
+                added = self._prepare(project_id, loose_list, restitched=False)
+
+        # Re-read snapshot after potentially slow stitching so concurrent edits are detected.
+        snapshot = session.snapshot()
+        current = chapters_of(snapshot)
+        target = _find(current, chapter_id) if chapter_id else current[-1]
+        if replace_target and target.pages != target_pages_before:
+            raise ProjectBusy(f"{target.name} changed while pages were being stitched; try again")
+
         edit = snapshot.edit()
         if added:
-            target.pages.extend(_add_page(edit, *page) for page in added)
+            if replace_target:
+                for page in target.pages:
+                    edit.remove_entity(page, RemovePolicy.CASCADE)
+                target.pages = [_add_page(edit, *page) for page in added]
+            else:
+                target.pages.extend(_add_page(edit, *page) for page in added)
+            if webtoon:
+                target.raw_sources = loose_raw_blobs
         elif prepared and not target.pages:
-            name, pages = prepared.pop(0)
+            name, pages, raw_blobs = prepared.pop(0)
             target.pages = [_add_page(edit, *page) for page in pages]
+            target.raw_sources = raw_blobs
             if re.fullmatch(r"Chapter \d+", target.name):
                 target.name = name.strip() or target.name
         position = current.index(target) + 1
-        for offset, (name, pages) in enumerate(prepared):
-            fresh = Chapter(id=uuid.uuid4().hex[:12], name=name.strip() or f"Chapter {len(current) + 1}")
+        for offset, (name, pages, raw_blobs) in enumerate(prepared):
+            fresh = Chapter(id=uuid.uuid4().hex[:12], name=name.strip() or f"Chapter {len(current) + 1}", raw_sources=raw_blobs)
             fresh.pages = [_add_page(edit, *page) for page in pages]
             current.insert(position + offset, fresh)
         write_chapters(edit, current)
@@ -464,11 +599,14 @@ class ProjectStore:
         """Pages as stored, ``(label, data, media type, width, height)``: restitched first when
         asked (webtoon chapters), then each normalized (:func:`_normalize`)."""
         if restitched and pages:
-            images = [Image.open(io.BytesIO(data)) for _, data in pages]
+            images = [_open_import_image(label, data) for label, data in pages]
             lossless = all(image.format == "PNG" for image in images)
             slices = restitch([_upright(image) for image in images], self.format(project_id).stitch, detect=_lenient(self.detector))
             width = len(str(len(slices)))
-            pages = [(f"{number:0{width}d}", data) for number, (data, *_) in enumerate(_encode_slices(slices, lossless), start=1)]
+            return [
+                (f"{number:0{width}d}", data, media_type, w, h)
+                for number, (data, media_type, w, h) in enumerate(_encode_slices(slices, lossless, self.lossless_pages), start=1)
+            ]
 
         def normalize(page: tuple[str, bytes]) -> tuple[str, bytes, str, int, int]:
             label, data = page
@@ -543,6 +681,49 @@ def _upright(image: Image.Image) -> Image.Image:
     from PIL import ImageOps
 
     return ImageOps.exif_transpose(image) or image
+
+
+def _open_import_image(label: str, data: bytes) -> Image.Image:
+    try:
+        image = codecs.open_page(data)
+        image.load()
+        return image
+    except (OSError, SyntaxError, ValueError) as error:
+        raise ValueError(f"{label} is not an image Urakatsu can read") from error
+
+
+def _chapter_has_work(snapshot: Snapshot, chapter: Chapter) -> bool:
+    """Whether any page in ``chapter`` already has detected/authored descendants (blocks, regions, layers)."""
+    return any(snapshot.descendants(page_id) for page_id in chapter.pages)
+
+
+def _chapter_raw_images(snapshot: Snapshot, chapter: Chapter) -> tuple[list[str], list[Image.Image]]:
+    """The chapter's untouched pre-stitch source blobs and decoded PIL images.
+
+    Reads ``chapter.raw_sources`` when available and intact; otherwise falls back to the chapter's
+    current page source blobs (capturing them as the raw baseline for future restitches).
+    """
+    if chapter.raw_sources:
+        try:
+            images = []
+            for blob in chapter.raw_sources:
+                image = codecs.open_page(snapshot.blobs.read(blob))
+                image.load()
+                images.append(image)
+            return list(chapter.raw_sources), images
+        except OSError:
+            pass  # fall back to current page sources if a legacy blob is missing
+    blobs: list[str] = []
+    images = []
+    for page in chapter.pages:
+        asset = snapshot.asset(page, "source")
+        if asset is None:
+            raise ValueError(f"page {page} has no source image")
+        blobs.append(asset.blob)
+        image = codecs.open_page(snapshot.blobs.read(asset.blob))
+        image.load()
+        images.append(image)
+    return blobs, images
 
 
 def _source_image(snapshot: Snapshot, page: str) -> Image.Image:

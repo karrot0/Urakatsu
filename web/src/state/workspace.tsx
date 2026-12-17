@@ -3,7 +3,7 @@
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 
-import { assetUrl, assetVersion, client, describeError, forgetAssets, removePages as removePagesRequest, uploadPageSources } from "../api/client";
+import { assetUrl, assetVersion, client, describeError, forgetAssets, removePages as removePagesRequest, restitchChapterRequest, uploadPageSources } from "../api/client";
 import { collect, importFiles, needsImport, type Incoming, type PageSource } from "../api/imports";
 import { challengeOf, type CatalogRuntime, type Challenge } from "../api/catalog";
 import { sources, type LinkView } from "../api/sources";
@@ -193,6 +193,8 @@ export interface State {
   palette: Palette;
   showBlocks: boolean;
   showRegions: boolean;
+  /** Webtoon canvas: interactive cut-line adjustment overlay is open for the current chapter. */
+  adjustingCuts: boolean;
   job?: JobState;
   importing?: number;
   error?: string;
@@ -225,7 +227,9 @@ export interface Actions {
   createChapter(name?: string): Promise<void>;
   renameChapter(chapterId: string, name: string): Promise<void>;
   deleteChapter(chapterId: string): Promise<void>;
-  restitchChapter(chapterId: string): Promise<void>;
+  restitchChapter(chapterId: string, cuts?: number[], stripHeight?: number): Promise<void>;
+  restitchChapters(chapterIds: string[]): Promise<void>;
+  setAdjustingCuts(on: boolean): void;
   setProjectFormat(format: ProjectFormatInit): Promise<void>;
   arrange(layout: ChapterLayout[]): Promise<void>;
   selectPage(pageId: string, mode?: SelectMode): void;
@@ -324,6 +328,17 @@ const BRUSH_KEY = "urakatsu.brush";
 const FILL_KEY = "urakatsu.fill";
 const RUN_KEY = "urakatsu.run";
 
+type StoredRun = { scope: RunScope; webtoonScope?: RunScope; stages: StageName[] };
+
+function loadRun(): StoredRun {
+  return loadJson<StoredRun>(RUN_KEY, { scope: "page", stages: [...STAGES] });
+}
+
+function defaultRunScope(webtoon: boolean): RunScope {
+  const stored = loadRun();
+  return webtoon ? (stored.webtoonScope ?? "chapter") : stored.scope;
+}
+
 function loadJson<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
@@ -375,12 +390,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     sourcesOpen: initialRoute.view === "sources",
     pageSelection: [],
     chapterSelection: [],
-    runScope: loadJson<{ scope: RunScope }>(RUN_KEY, { scope: "page" }).scope,
-    runStages: loadJson<{ stages: StageName[] }>(RUN_KEY, { stages: [...STAGES] }).stages,
+    runScope: loadRun().scope,
+    runStages: loadRun().stages,
     theme: loadTheme(),
     palette: loadPalette(),
     showBlocks: true,
     showRegions: true,
+    adjustingCuts: false,
   });
   const jobRef = useRef<JobState | undefined>(undefined);
   /** Called after each event of the running job, and when it ends (masked jobs waiting on it). */
@@ -451,7 +467,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         const page = project.pages.some((p) => p.id === pageId) ? pageId : project.pages[0]?.id;
         const first = project.pages.find((p) => p.id === page);
         if (first) void assetUrl(id, first.id, "source", assetVersion(first, "source")).catch(() => undefined);
-        setState((s) => ({ ...s, project, link: undefined, pageId: page, blockId: undefined, job: undefined, view: "source" }));
+        const webtoon = project.format?.kind === "webtoon";
+        setState((s) => ({
+          ...s,
+          project,
+          link: undefined,
+          pageId: page,
+          blockId: undefined,
+          job: undefined,
+          view: "source",
+          adjustingCuts: false,
+          runScope: defaultRunScope(webtoon),
+        }));
         const link = features.sources ? await sources.link(id) : null;
         setState((s) => (s.project?.id === id ? { ...s, link } : s));
       } catch (error) {
@@ -462,7 +489,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
 
   const closeProject = useCallback(() => {
-    setState((s) => ({ ...s, project: undefined, link: undefined, pageId: undefined, blockId: undefined, job: undefined }));
+    setState((s) => ({ ...s, project: undefined, link: undefined, pageId: undefined, blockId: undefined, job: undefined, adjustingCuts: false }));
     void refresh();
   }, [refresh]);
 
@@ -572,12 +599,23 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         fail(error);
         return;
       }
-      if (needsImport(items)) {
+      const webtoon = project.format?.kind === "webtoon";
+      if (needsImport(items) || webtoon) {
+        const target = chapterId ? project.chapters.find((c) => c.id === chapterId) : project.chapters[project.chapters.length - 1];
+        const beforePages = target?.pageIds ?? [];
         setState((s) => ({ ...s, importing: (s.importing ?? 0) + items.length }));
         try {
           const { pages } = await importFiles(project.id, items, chapterId);
-          await reloadProject(project.id);
-          setState((s) => ({ ...s, pageId: s.pageId ?? pages[0] }));
+          const next = await client.getProject({ projectId: project.id });
+          const live = new Set(next.pages.map((p) => p.id));
+          for (const oldId of beforePages) if (!live.has(oldId)) forgetAssets(project.id, oldId);
+          setState((s) =>
+            withLiveSelection({
+              ...s,
+              project: next,
+              pageId: s.pageId && live.has(s.pageId) ? s.pageId : (pages[0] ?? next.pages[0]?.id),
+            }),
+          );
         } catch (error) {
           fail(error);
         } finally {
@@ -587,8 +625,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       }
       const list = items.map((item) => item.file);
       list.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-      const target = chapterId ? project.chapters.find((c) => c.id === chapterId) : project.chapters[project.chapters.length - 1];
-      const stitchAfter = project.format?.kind === "webtoon" && list.length > 1 && (!target || target.pageIds.length === 0);
       try {
         let first: string | undefined;
         for (const file of list) {
@@ -599,16 +635,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             chapterId: chapterId ?? "",
           });
           first ??= page.id;
-        }
-        if (stitchAfter && first) {
-          const fresh = await client.getProject({ projectId: project.id });
-          const chapter = fresh.chapters.find((c) => c.pageIds.includes(first!));
-          if (chapter) {
-            const next = await client.restitchChapter({ projectId: project.id, chapterId: chapter.id });
-            for (const pageId of chapter.pageIds) forgetAssets(project.id, pageId);
-            setState((s) => ({ ...s, project: next, pageId: next.chapters.find((c) => c.id === chapter.id)?.pageIds[0] ?? s.pageId }));
-            return;
-          }
         }
         await reloadProject(project.id);
         setState((s) => ({ ...s, pageId: s.pageId ?? first }));
@@ -729,21 +755,74 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
 
   const restitchChapter = useCallback(
-    async (chapterId: string) => {
+    async (chapterId: string, cuts?: number[], stripHeight?: number) => {
       const project = state.project;
-      const old = project?.chapters.find((c) => c.id === chapterId)?.pageIds ?? [];
+      if (!project) return;
+      const old = project.chapters.find((c) => c.id === chapterId)?.pageIds ?? [];
       const viewing = !!state.pageId && old.includes(state.pageId);
-      await restructure((projectId) => client.restitchChapter({ projectId, chapterId }));
-      if (project) for (const pageId of old) forgetAssets(project.id, pageId);
+      await restructure(async (projectId) => {
+        if (cuts !== undefined) {
+          await restitchChapterRequest(projectId, chapterId, cuts, stripHeight);
+          return client.getProject({ projectId });
+        }
+        return client.restitchChapter({ projectId, chapterId });
+      });
+      for (const pageId of old) forgetAssets(project.id, pageId);
       // The page being viewed is gone: show the chapter's first new page.
-      if (viewing) setState((s) => ({ ...s, pageId: s.project?.chapters.find((c) => c.id === chapterId)?.pageIds[0] ?? s.pageId, blockId: undefined }));
+      if (viewing) {
+        setState((s) => ({
+          ...s,
+          pageId: s.project?.chapters.find((c) => c.id === chapterId)?.pageIds[0] ?? s.pageId,
+          blockId: undefined,
+          adjustingCuts: false,
+        }));
+      }
     },
     [state.project, state.pageId, restructure],
   );
 
+  const restitchChapters = useCallback(
+    async (chapterIds: string[]) => {
+      const project = state.project;
+      if (!project || !chapterIds.length) return;
+      const oldByChapter = new Map(project.chapters.map((c) => [c.id, c.pageIds]));
+      const viewingChapter = chapterIds.find((id) => state.pageId && (oldByChapter.get(id) ?? []).includes(state.pageId));
+      try {
+        let next: Project | undefined;
+        for (const chapterId of chapterIds) {
+          next = await client.restitchChapter({ projectId: project.id, chapterId });
+          for (const pageId of oldByChapter.get(chapterId) ?? []) forgetAssets(project.id, pageId);
+        }
+        if (next) {
+          const finalProject = next;
+          setState((s) => {
+            const targetPage = viewingChapter ? finalProject.chapters.find((c) => c.id === viewingChapter)?.pageIds[0] : undefined;
+            const pageId = targetPage ?? (finalProject.pages.some((p) => p.id === s.pageId) ? s.pageId : finalProject.pages[0]?.id);
+            return withLiveSelection({ ...s, project: finalProject, pageId, blockId: undefined, adjustingCuts: false });
+          });
+        }
+      } catch (error) {
+        fail(error);
+        await reloadProject(project.id).catch(() => undefined);
+      }
+    },
+    [state.project, state.pageId, fail, reloadProject],
+  );
+
   const setProjectFormat = useCallback(
-    (format: ProjectFormatInit) => restructure((projectId) => client.setProjectFormat({ projectId, format })),
-    [restructure],
+    async (format: ProjectFormatInit) => {
+      const prevKind = state.project?.format?.kind === "webtoon" ? "webtoon" : "manga";
+      await restructure((projectId) => client.setProjectFormat({ projectId, format }));
+      const nextKind = format.kind === "webtoon" ? "webtoon" : "manga";
+      if (nextKind !== prevKind) {
+        setState((s) => ({
+          ...s,
+          runScope: defaultRunScope(nextKind === "webtoon"),
+          adjustingCuts: nextKind === "webtoon" ? s.adjustingCuts : false,
+        }));
+      }
+    },
+    [state.project?.format?.kind, restructure],
   );
 
   const arrange = useCallback(
@@ -1158,6 +1237,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       renameChapter,
       deleteChapter,
       restitchChapter,
+      restitchChapters,
+      setAdjustingCuts: (adjustingCuts) => setState((s) => (s.adjustingCuts === adjustingCuts ? s : { ...s, adjustingCuts })),
       setProjectFormat,
       arrange,
       selectPage: (pageId, mode = "replace") =>
@@ -1203,12 +1284,19 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       cancelDownload,
       setRunScope: (runScope) =>
         setState((s) => {
-          saveJson(RUN_KEY, { scope: runScope, stages: s.runStages });
+          const stored = loadRun();
+          const webtoon = s.project?.format?.kind === "webtoon";
+          saveJson(RUN_KEY, {
+            ...stored,
+            ...(webtoon ? { webtoonScope: runScope } : { scope: runScope }),
+            stages: s.runStages,
+          });
           return { ...s, runScope };
         }),
       setRunStages: (runStages) =>
         setState((s) => {
-          saveJson(RUN_KEY, { scope: s.runScope, stages: runStages });
+          const stored = loadRun();
+          saveJson(RUN_KEY, { ...stored, stages: runStages });
           return { ...s, runStages };
         }),
       setLayerVisibility,
@@ -1248,6 +1336,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       renameChapter,
       deleteChapter,
       restitchChapter,
+      restitchChapters,
       setProjectFormat,
       arrange,
       run,

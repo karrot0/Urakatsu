@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   FileImage,
+  GalleryVertical,
   Layers,
   LoaderCircle,
   Monitor,
@@ -58,16 +59,25 @@ const popupItem =
   "flex min-h-[30px] w-full cursor-default items-center gap-2 rounded-control bg-transparent px-2 py-0.5 text-left text-fg transition-colors duration-[20ms] ease-in outline-none select-none hover:bg-hover focus-visible:bg-hover data-[highlighted]:bg-hover [&_svg]:shrink-0";
 
 export function CommandBar() {
-  const ws = useWorkspacePick("project", "pageId", "view", "showBlocks", "showRegions");
+  const ws = useWorkspacePick("project", "pageId", "view", "showBlocks", "showRegions", "adjustingCuts");
   const page = currentPage(ws);
   const chapter = chapterOf(ws, ws.pageId);
   const project = ws.project!;
+  const webtoon = project.format?.kind === "webtoon";
   const hasLayers = !!page && page.rasterLayers.length > 0;
 
   return (
     <header className="flex h-12 items-center gap-2 py-0 pr-2 pl-3 shadow-[inset_0_-1px_0_var(--border-soft)]" data-titlebar>
-      <nav className="flex min-w-0 flex-1 items-center gap-1 text-fg-2 [&_svg]:shrink-0 [&_svg]:text-icon-2" aria-label="Location">
-        {chapter && page ? (
+      <nav className="flex min-w-0 flex-1 items-center gap-1.5 text-fg-2 [&_svg]:shrink-0 [&_svg]:text-icon-2" aria-label="Location">
+        {chapter && page && webtoon ? (
+          <>
+            <GalleryVertical size={14} />
+            <span className="truncate font-medium text-fg">{chapter.name}</span>
+            <span className="flex-none rounded-pill bg-surface-fill px-1.5 py-0.5 text-[11px] tabular-nums text-fg-3">
+              {ws.adjustingCuts ? "Adjusting cuts" : `Strip · ${chapter.pageIds.length} ${chapter.pageIds.length === 1 ? "slice" : "slices"}`}
+            </span>
+          </>
+        ) : chapter && page ? (
           <>
             <BookOpen size={14} />
             <span className="truncate">{chapter.name}</span>

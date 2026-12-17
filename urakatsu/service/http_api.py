@@ -94,6 +94,11 @@ class ArrangeBody(BaseModel):
     chapters: list[ChapterLayoutBody]
 
 
+class RestitchBody(BaseModel):
+    cuts: Optional[list[int]] = None
+    strip_height: Optional[int] = None
+
+
 def operation(body: RunBody) -> Operation:
     if body.operation == "full":
         return Operation.full()
@@ -257,11 +262,22 @@ def api_router(ws: Workspace) -> APIRouter:
         return attachment(data, filename, "application/zip")
 
     @router.post("/projects/{project_id}/chapters/{chapter_id}/restitch")
-    async def restitch_chapter(project_id: str, chapter_id: str):
+    async def restitch_chapter(project_id: str, chapter_id: str, body: Optional[RestitchBody] = None):
         try:
-            return await ws.restitch_chapter(project_id, chapter_id)
+            cuts = body.cuts if body is not None else None
+            strip_height = body.strip_height if body is not None else None
+            return await ws.restitch_chapter(project_id, chapter_id, cuts=cuts, strip_height=strip_height)
         except Exception as error:
             raise http_error(error)
+
+    @router.get("/projects/{project_id}/chapters/{chapter_id}/thumbnail")
+    def chapter_thumbnail(project_id: str, chapter_id: str, v: Optional[str] = None):
+        found = guard(ws.chapter_thumbnail, project_id, chapter_id)
+        if found is None:
+            raise HTTPException(404, f"chapter {chapter_id} has no pages")
+        data, content_type = found
+        cache = "private, max-age=31536000, immutable" if v else "no-cache"
+        return Response(content=data, media_type=content_type, headers={"cache-control": cache})
 
     @router.delete("/projects/{project_id}/chapters/{chapter_id}")
     def delete_chapter(project_id: str, chapter_id: str):
@@ -280,11 +296,14 @@ def api_router(ws: Workspace) -> APIRouter:
         index: Optional[int] = Form(None),
         chapter_id: Optional[str] = Form(None),
     ):
+        uploads = [(upload.filename or "page", await upload.read()) for upload in files]
+        if index is None and guard(ws.store.format, project_id).kind == "webtoon":
+            result = await asyncio.to_thread(guard, ws.import_files, project_id, uploads, chapter_id or None)
+            return [guard(ws.page, project_id, page_id) for page_id in result["pages"]]
         pages = []
-        for offset, upload in enumerate(files):
-            data = await upload.read()
+        for offset, (filename, data) in enumerate(uploads):
             position = index + offset if index is not None else None
-            pages.append(guard(ws.add_page, project_id, upload.filename or "page", data, position, chapter_id))
+            pages.append(guard(ws.add_page, project_id, filename, data, position, chapter_id))
         return pages
 
     @router.post("/projects/{project_id}/import", status_code=201)

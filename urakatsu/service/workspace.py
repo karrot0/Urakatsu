@@ -329,9 +329,16 @@ class Workspace:
             if job.project_id == project_id and job.status == "running":
                 raise ProjectBusy("stop the running job before restructuring the project")
 
-    async def restitch_chapter(self, project_id: str, chapter_id: str) -> ProjectView:
-        """Cuts a chapter's strip again (``ProjectStore.restitch_chapter``). Waits for the
-        detection model when the pipeline is using it."""
+    async def restitch_chapter(
+        self,
+        project_id: str,
+        chapter_id: str,
+        cuts: Optional[list[int]] = None,
+        strip_height: Optional[int] = None,
+    ) -> ProjectView:
+        """Cuts a chapter's strip again (``ProjectStore.restitch_chapter``). When ``cuts`` is
+        omitted, SmartStitch finds quiet rows and waits for the detection model if busy; when
+        ``cuts`` is supplied, slices at those exact interior Y coordinates."""
         self._idle(project_id)
         if self.automations.busy:
             raise ProjectBusy("an automation is running; stop it before restitching")
@@ -341,7 +348,7 @@ class Workspace:
             self.bind(asyncio.get_running_loop())
         self._restitching.add(project_id)
         try:
-            await asyncio.to_thread(self.store.restitch_chapter, project_id, chapter_id)
+            await asyncio.to_thread(self.store.restitch_chapter, project_id, chapter_id, cuts, strip_height)
         finally:
             self._restitching.discard(project_id)
         return self.project_view(project_id)
@@ -709,6 +716,79 @@ class Workspace:
         except OSError:
             pass  # a read-only or full disk only costs the next start a decode
         return data
+
+    def chapter_thumbnail(self, project_id: str, chapter_id: str, width: int = 160, max_height: int = 420) -> Optional[tuple[bytes, str]]:
+        """A stitched vertical preview thumbnail of a chapter's top slices, cached under the
+        content hash of the contributing page blobs so webtoon chapters preview as one continuous
+        strip rather than Slice #1 alone."""
+        import hashlib
+
+        snapshot = self.session(project_id).snapshot()
+        chapter = next((ch for ch in chapters_of(snapshot) if ch.id == chapter_id), None)
+        if chapter is None:
+            raise KeyError(f"chapter {chapter_id} does not exist")
+        if not chapter.pages:
+            return None
+
+        # Pick enough top pages to fill ``max_height`` once scaled to ``width``.
+        chosen: list[tuple[str, int]] = []
+        accumulated = 0
+        for page_id in chapter.pages:
+            asset = snapshot.asset(page_id, "source")
+            if asset is None:
+                continue
+            meta = snapshot.page(page_id)
+            scaled_h = max(1, round(meta.height * width / max(1.0, meta.width)))
+            chosen.append((asset.blob, scaled_h))
+            accumulated += scaled_h
+            if accumulated >= max_height:
+                break
+        if not chosen:
+            return None
+
+        digest = hashlib.blake2b(
+            f"{width}x{max_height}:" .encode("ascii") + ",".join(blob for blob, _ in chosen).encode("ascii"),
+            digest_size=16,
+        ).hexdigest()
+        cache_key = f"ch:{digest}"
+        cached = self._thumbnails.get(cache_key)
+        if cached is not None:
+            return cached, "image/jpeg"
+
+        path = home() / "cache" / "thumbnails" / f"ch_{digest}.jpg"
+        try:
+            data = path.read_bytes()
+            self._thumbnails[cache_key] = data
+            return data, "image/jpeg"
+        except OSError:
+            pass
+
+        out_height = min(max_height, accumulated)
+        canvas = Image.new("RGB", (width, out_height), (255, 255, 255))
+        y = 0
+        for blob, scaled_h in chosen:
+            if y >= out_height:
+                break
+            image = codecs.open_page(snapshot.blobs.read(blob)).convert("RGB")
+            resized = image.resize((width, scaled_h), Image.Resampling.LANCZOS)
+            remaining = out_height - y
+            if resized.height > remaining:
+                resized = resized.crop((0, 0, width, remaining))
+            canvas.paste(resized, (0, y))
+            y += resized.height
+
+        buffer = io.BytesIO()
+        canvas.save(buffer, format="JPEG", quality=82)
+        data = buffer.getvalue()
+        self._thumbnails[cache_key] = data
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
+            tmp.write_bytes(data)
+            tmp.replace(path)
+        except OSError:
+            pass
+        return data, "image/jpeg"
 
     def asset(self, project_id: str, page_id: str, kind: str) -> Optional[tuple[bytes, str, int, int]]:
         snapshot = self.session(project_id).snapshot()

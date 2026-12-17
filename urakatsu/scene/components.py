@@ -131,6 +131,10 @@ class Chapter(BaseModel):
     pages: list[str] = Field(default_factory=list)
     # The linked source's chapter id when the chapter was downloaded from a source.
     remote: Optional[str] = None
+    # Content-addressed blob hashes of the original pre-stitch source images, kept for webtoon
+    # chapters so re-stitching and manual cut adjustments always read untouched sources without
+    # generational WebP re-encoding loss.
+    raw_sources: list[str] = Field(default_factory=list)
 
 
 class Chapters(Component):
