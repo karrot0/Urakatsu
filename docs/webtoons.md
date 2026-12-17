@@ -15,29 +15,30 @@ The format button beside the project name (a book for manga, a strip for webtoon
 - **Manga:** pages are kept as they come.
 - **Webtoon:** for webtoons, manhwa and manhua.
 
-The format is stored in the project's `project.json`. Changing it changes nothing already in the
-project. Chapters downloaded from a linked source afterwards are restitched as they arrive, before
-they appear. Images added to an empty chapter are restitched once they are all added.
+The format is stored in the project's `project.json`. Switching an existing project from Manga to
+Webtoon (or changing stitch settings) prompts to restitch existing chapters right away. Chapters
+downloaded from a linked source or images dropped/uploaded into a webtoon chapter are restitched
+atomically in one undoable step. Original pre-stitch sources are kept on the chapter so repeated
+restitches never degrade lossy sources.
 
-## Restitch a chapter
+## Restitch and adjust cut lines
 
-In a webtoon project each chapter row has a **Restitch** button (scissors). It joins the
-chapter's pages and cuts them again with the current settings, replacing the chapter's pages in
-one step that Undo reverts. Work done on the old pages (text, cleanup) goes with them, so
-restitch a chapter before translating it. The chapter keeps its name and its link to the source.
+In a webtoon project each chapter row has a **Restitch** button (scissors) to re-run SmartStitch,
+and both the sidebar's stitched chapter card and the canvas status bar offer **Cuts** to visually
+adjust cut lines right on the stitched strip. Drag any horizontal cut guide up or down, double-click
+or use **Add cut** to insert a cut, remove a cut to merge adjacent slices, or click **Auto** to let
+SmartStitch choose cuts, then click **Apply cuts** to re-slice in one undoable commit. Work done on
+the old slices (text, cleanup) goes with them, so adjust cuts before translating. The chapter keeps
+its name and its link to the source.
 
 ## Read and edit as one strip
 
-In a webtoon project the canvas shows the chapter as it is read: its pages joined edge to edge in
-one strip, fitted to the width, scrolled from top to bottom. The page in the middle of the view is
-the current one, with its text blocks, layers and tools, edited where it sits in the strip.
-Scrolling on makes the next page current without moving anything; clicking a page makes it
-current; choosing a page in the sidebar scrolls to it. While a stroke, a move, text editing or a
-fill selection is in progress, the current page stays put.
-
-In the Rendered view, pages that have been through the pipeline show their render and the others
-their source. **Strip** in the status bar switches to one page at a time and back; the choice is
-remembered.
+In a webtoon project the sidebar previews each chapter as a single stitched strip (with an optional
+**Slices (N)** toggle for per-slice inspection) and the canvas shows the chapter as one seamless
+strip, fitted to the width, scrolled from top to bottom. All visible slices in the viewport render
+their active view (`Source`, `Layers`, or `Rendered`) and overlays continuously across seams. The
+Run scope defaults to **Current chapter**, and the status bar shows total strip dimensions.
+**Strip** in the status bar switches to one slice at a time and back; the choice is remembered.
 
 ## How the cuts are chosen
 

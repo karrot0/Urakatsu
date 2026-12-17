@@ -2,12 +2,12 @@
 // project, chapter and page editor. Desktop keeps App's own layout; this replaces it only on
 // phone widths (useMobile).
 
-import { BookOpen, Boxes, Compass, Download, FileDown, FolderPlus, ImagePlus, ImageUp, Link2, Pencil, Play, Plus, RotateCw, Settings, ShieldCheck, Sparkles, Square, Trash2, X } from "lucide-react";
+import { BookOpen, Boxes, Compass, Download, FileDown, FolderPlus, GalleryVertical, ImagePlus, ImageUp, Link2, LoaderCircle, Pencil, Play, Plus, RotateCw, Scissors, Settings, ShieldCheck, Sparkles, Square, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { cn } from "cn";
 
-import { assetHref, assetVersion, describeError, exportPage } from "../../api/client";
+import { assetHref, assetVersion, chapterThumbnailHref, describeError, exportPage } from "../../api/client";
 import { PAGE_ACCEPT } from "../../api/imports";
 import { sources, type LinkedChapter } from "../../api/sources";
 import { plural } from "../../format";
@@ -15,6 +15,7 @@ import type { Page } from "../../gen/urakatsu/v1/urakatsu_pb";
 import { STAGES, pageComplete, stageDone, useWorkspace } from "../../state/workspace";
 import { confirm } from "../ConfirmDialog";
 import { ModelsPage } from "../ModelsPage";
+import { ProjectFormatControls } from "../ProjectFormat";
 import { SourcesPage } from "../SourcesPage";
 import { ProjectCover } from "../Start";
 import { swapSources } from "../swapSource";
@@ -93,15 +94,29 @@ export function MobileApp() {
           chapterId={chapter.id}
           enter={enter}
           onBack={pop(() => setChapterId(undefined))}
-          onOpenPage={(pageId) =>
+          onOpenPage={(pageId, adjustCuts = false) =>
             push(() => {
               ws.selectPage(pageId);
+              ws.setAdjustingCuts(adjustCuts);
               setEditing(true);
             })
           }
         />
       ) : ws.project ? (
-        <ProjectScreen key={ws.project.id} enter={enter} onBack={pop(ws.closeProject)} onOpenChapter={(id) => push(() => setChapterId(id))} />
+        <ProjectScreen
+          key={ws.project.id}
+          enter={enter}
+          onBack={pop(ws.closeProject)}
+          onOpenChapter={(id) => push(() => setChapterId(id))}
+          onOpenCuts={(id, pageId) =>
+            push(() => {
+              setChapterId(id);
+              ws.selectPage(pageId);
+              ws.setAdjustingCuts(true);
+              setEditing(true);
+            })
+          }
+        />
       ) : (
         <Library enter={enter} onOpen={(id) => push(() => void ws.openProject(id))} />
       )}
@@ -264,19 +279,47 @@ function Empty({ title, detail, children }: { title: string; detail?: string; ch
 
 const REMOTE_PAGE = 40;
 
-function ProjectScreen({ enter, onBack, onOpenChapter }: { enter: Enter; onBack: (swiped?: boolean) => void; onOpenChapter: (id: string) => void }) {
+function ProjectScreen({
+  enter,
+  onBack,
+  onOpenChapter,
+  onOpenCuts,
+}: {
+  enter: Enter;
+  onBack: (swiped?: boolean) => void;
+  onOpenChapter: (id: string) => void;
+  onOpenCuts: (chapterId: string, pageId: string) => void;
+}) {
   const ws = useWorkspace();
   const project = ws.project!;
+  const webtoon = project.format?.kind === "webtoon";
   const [adding, setAdding] = useState(false);
+  const [formatOpen, setFormatOpen] = useState(false);
+  const [restitching, setRestitching] = useState(false);
   const [renaming, setRenaming] = useState<{ id?: string; value: string }>();
   const [menu, setMenu] = useState<string>();
   const [remoteShown, setRemoteShown] = useState(REMOTE_PAGE);
   const upload = useRef<HTMLInputElement>(null);
   const pages = useMemo(() => new Map(project.pages.map((page) => [page.id, page])), [project.pages]);
   const remote = ws.link?.chapters.filter((c) => !c.chapter_id) ?? [];
-  const busy = ws.job?.status === "running";
+  const busy = ws.job?.status === "running" || restitching;
   const target = project.chapters.find((c) => c.id === menu);
   const last = project.chapters[project.chapters.length - 1];
+
+  const restitchTarget = async (chapterId: string, chapterName: string, pageIds: string[]) => {
+    const worked = pageIds.filter((id) => {
+      const p = pages.get(id);
+      return p && STAGES.some((stage) => stageDone(p, stage));
+    }).length;
+    const loss = worked ? ` Work on ${worked} of its slices (text, cleanup) is discarded.` : "";
+    if (!(await confirm({ title: `Restitch ${chapterName}?`, description: `Its ${pageIds.length} slices are joined into one strip and cut again where no text is cut.${loss} You can undo this.`, action: "Restitch", danger: worked > 0 }))) return;
+    setRestitching(true);
+    try {
+      await ws.restitchChapter(chapterId);
+    } finally {
+      setRestitching(false);
+    }
+  };
 
   return (
     <Screen
@@ -284,9 +327,14 @@ function ProjectScreen({ enter, onBack, onOpenChapter }: { enter: Enter; onBack:
       enter={enter}
       back={{ label: "Library", onBack }}
       actions={
-        <GlassButton label="Add" onClick={() => setAdding(true)}>
-          <Plus size={22} strokeWidth={2.25} />
-        </GlassButton>
+        <>
+          <GlassButton label={webtoon ? "Format: Webtoon" : "Format: Manga"} onClick={() => setFormatOpen(true)}>
+            {restitching ? <LoaderCircle size={20} className="animate-spin motion-reduce:animate-none" /> : webtoon ? <GalleryVertical size={20} /> : <BookOpen size={20} />}
+          </GlassButton>
+          <GlassButton label="Add" onClick={() => setAdding(true)}>
+            <Plus size={22} strokeWidth={2.25} />
+          </GlassButton>
+        </>
       }
     >
       {ws.link && (
@@ -311,9 +359,11 @@ function ProjectScreen({ enter, onBack, onOpenChapter }: { enter: Enter; onBack:
           {project.chapters.map((chapter) => (
             <ChapterRow
               key={chapter.id}
+              chapterId={chapter.id}
               name={chapter.name}
               pages={chapter.pageIds.map((id) => pages.get(id)).filter((p): p is Page => !!p)}
               projectId={project.id}
+              webtoon={webtoon}
               onOpen={() => onOpenChapter(chapter.id)}
               onMenu={() => setMenu(chapter.id)}
             />
@@ -358,10 +408,17 @@ function ProjectScreen({ enter, onBack, onOpenChapter }: { enter: Enter; onBack:
           />
           <ActionList
             actions={[
+              { label: webtoon ? "Format: Webtoon (stitch settings)" : "Format: Manga", icon: webtoon ? GalleryVertical : BookOpen, onSelect: () => (setAdding(false), setFormatOpen(true)) },
               { label: ws.link ? "Link another series" : "Link a series", icon: Link2, onSelect: () => (setAdding(false), ws.setSourcesOpen(true)) },
               { label: "Rename project", icon: Pencil, onSelect: () => (setAdding(false), setRenaming({ value: project.name })) },
             ]}
           />
+        </div>
+      </Sheet>
+
+      <Sheet open={formatOpen} onOpenChange={setFormatOpen} title="Project format" detents="fit">
+        <div className="pt-1">
+          <ProjectFormatControls onBusyChange={setRestitching} />
         </div>
       </Sheet>
 
@@ -371,6 +428,28 @@ function ProjectScreen({ enter, onBack, onOpenChapter }: { enter: Enter; onBack:
             <ActionList
               actions={[
                 { label: "Open", icon: BookOpen, onSelect: () => (setMenu(undefined), onOpenChapter(target.id)) },
+                ...(webtoon && target.pageIds.length > 0
+                  ? [
+                      {
+                        label: "Adjust cut lines",
+                        icon: Scissors,
+                        disabled: busy,
+                        onSelect: () => {
+                          setMenu(undefined);
+                          onOpenCuts(target.id, target.pageIds[0]);
+                        },
+                      },
+                      {
+                        label: "Restitch chapter",
+                        icon: GalleryVertical,
+                        disabled: busy,
+                        onSelect: () => {
+                          setMenu(undefined);
+                          void restitchTarget(target.id, target.name, target.pageIds);
+                        },
+                      },
+                    ]
+                  : []),
                 { label: "Rename chapter", icon: Pencil, onSelect: () => (setMenu(undefined), setRenaming({ id: target.id, value: target.name })) },
               ]}
             />
@@ -420,21 +499,45 @@ function ProjectScreen({ enter, onBack, onOpenChapter }: { enter: Enter; onBack:
   );
 }
 
-function ChapterRow({ name, pages, projectId, onOpen, onMenu }: { name: string; pages: Page[]; projectId: string; onOpen: () => void; onMenu: () => void }) {
+function ChapterRow({
+  chapterId,
+  name,
+  pages,
+  projectId,
+  webtoon,
+  onOpen,
+  onMenu,
+}: {
+  chapterId: string;
+  name: string;
+  pages: Page[];
+  projectId: string;
+  webtoon: boolean;
+  onOpen: () => void;
+  onMenu: () => void;
+}) {
   const press = useLongPress(onMenu);
   const first = pages[0];
   const done = pages.filter(pageComplete).length;
+  const thumbVersion = pages.slice(0, 4).map((p) => assetVersion(p, "source")).join("-");
+  const unit = webtoon ? "slice" : "page";
   return (
     <ListRow
       leading={
         first ? (
-          <img className="h-12 w-9 flex-none rounded-[5px] bg-surface-fill object-cover shadow-[0_0_0_0.5px_var(--border)]" src={assetHref(projectId, first.id, "thumbnail", assetVersion(first, "thumbnail"))} alt="" loading="lazy" draggable={false} />
+          <img
+            className="h-12 w-9 flex-none rounded-[5px] bg-surface-fill object-cover object-top shadow-[0_0_0_0.5px_var(--border)]"
+            src={webtoon ? chapterThumbnailHref(projectId, chapterId, thumbVersion) : assetHref(projectId, first.id, "thumbnail", assetVersion(first, "thumbnail"))}
+            alt=""
+            loading="lazy"
+            draggable={false}
+          />
         ) : (
           <span className="h-12 w-9 flex-none rounded-[5px] bg-surface-fill" aria-hidden />
         )
       }
       title={name}
-      subtitle={pages.length === 0 ? "No pages" : done === pages.length ? `${plural(pages.length, "page")}, translated` : `${plural(pages.length, "page")}, ${done} translated`}
+      subtitle={pages.length === 0 ? "No pages" : done === pages.length ? `${plural(pages.length, unit)}, translated` : `${plural(pages.length, unit)}, ${done} translated`}
       chevron
       onClick={onOpen}
       {...press}
@@ -520,9 +623,20 @@ function ProgressRing({ value }: { value: number }) {
 
 // ---- chapter ------------------------------------------------------------------------------------
 
-function ChapterScreen({ chapterId, enter, onBack, onOpenPage }: { chapterId: string; enter: Enter; onBack: (swiped?: boolean) => void; onOpenPage: (pageId: string) => void }) {
+function ChapterScreen({
+  chapterId,
+  enter,
+  onBack,
+  onOpenPage,
+}: {
+  chapterId: string;
+  enter: Enter;
+  onBack: (swiped?: boolean) => void;
+  onOpenPage: (pageId: string, adjustCuts?: boolean) => void;
+}) {
   const ws = useWorkspace();
   const project = ws.project!;
+  const webtoon = project.format?.kind === "webtoon";
   const chapter = project.chapters.find((c) => c.id === chapterId)!;
   const pages = useMemo(() => {
     const byId = new Map(project.pages.map((page) => [page.id, page]));
@@ -531,8 +645,22 @@ function ChapterScreen({ chapterId, enter, onBack, onOpenPage }: { chapterId: st
   const upload = useRef<HTMLInputElement>(null);
   const [menu, setMenu] = useState<Page>();
   const [exporting, setExporting] = useState(false);
+  const [restitching, setRestitching] = useState(false);
+  const [showSlices, setShowSlices] = useState(false);
   const running = ws.job?.status === "running";
   const progress = ws.job && ws.job.total ? ws.job.completed / ws.job.total : 0;
+
+  const restitch = async () => {
+    const worked = pages.filter((p) => STAGES.some((stage) => stageDone(p, stage))).length;
+    const loss = worked ? ` Work on ${worked} of its slices (text, cleanup) is discarded.` : "";
+    if (!(await confirm({ title: `Restitch ${chapter.name}?`, description: `Its ${pages.length} slices are joined into one strip and cut again where no text is cut.${loss} You can undo this.`, action: "Restitch", danger: worked > 0 }))) return;
+    setRestitching(true);
+    try {
+      await ws.restitchChapter(chapter.id);
+    } finally {
+      setRestitching(false);
+    }
+  };
 
   return (
     <Screen
@@ -541,6 +669,11 @@ function ChapterScreen({ chapterId, enter, onBack, onOpenPage }: { chapterId: st
       back={{ label: `Back to ${project.name}`, onBack }}
       actions={
         <>
+          {webtoon && pages.length > 0 && (
+            <GlassButton label="Restitch chapter" disabled={running || restitching} onClick={() => void restitch()}>
+              {restitching ? <LoaderCircle size={18} className="animate-spin motion-reduce:animate-none" /> : <Scissors size={18} />}
+            </GlassButton>
+          )}
           <GlassButton label="Add pages" disabled={running} onClick={() => upload.current?.click()}>
             <ImagePlus size={20} />
           </GlassButton>
@@ -578,20 +711,79 @@ function ChapterScreen({ chapterId, enter, onBack, onOpenPage }: { chapterId: st
             <ImagePlus size={18} /> Add pages
           </GlassButton>
         </Empty>
+      ) : webtoon && !showSlices ? (
+        <div className="flex flex-col gap-3 pt-1">
+          <div className="flex items-center justify-between gap-2 rounded-group bg-grouped-cell px-3 py-2 text-[13px]">
+            <span className="inline-flex items-center gap-1.5 font-medium text-fg">
+              <GalleryVertical size={15} className="text-brand" />
+              Stitched strip · {plural(pages.length, "slice")}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className="cursor-pointer rounded-pill bg-surface px-2.5 py-1 text-xs font-medium text-fg-2 active:opacity-70"
+                disabled={running || restitching}
+                onClick={() => onOpenPage(pages[0].id, true)}
+              >
+                Adjust cuts
+              </button>
+              <button
+                type="button"
+                className="cursor-pointer rounded-pill bg-surface px-2.5 py-1 text-xs font-medium text-brand active:opacity-70"
+                onClick={() => setShowSlices(true)}
+              >
+                Slices
+              </button>
+            </div>
+          </div>
+          <div className="overflow-hidden rounded-card bg-surface shadow-raised" aria-label="Stitched chapter preview">
+            {pages.map((page) => (
+              <button
+                key={page.id}
+                type="button"
+                className="block w-full cursor-pointer border-0 bg-transparent p-0 text-left outline-none active:opacity-90"
+                onClick={() => onOpenPage(page.id)}
+              >
+                <img
+                  className="block w-full select-none"
+                  src={assetHref(project.id, page.id, pageComplete(page) ? "render" : "source", assetVersion(page, pageComplete(page) ? "render" : "source"))}
+                  alt={page.name}
+                  loading="lazy"
+                  decoding="async"
+                  draggable={false}
+                />
+              </button>
+            ))}
+          </div>
+        </div>
       ) : (
-        <ul className="grid grid-cols-3 gap-x-3 gap-y-4 pt-1" aria-label="Pages">
-          {pages.map((page, index) => (
-            <PageTile
-              key={page.id}
-              page={page}
-              number={index + 1}
-              projectId={project.id}
-              stage={running && ws.job?.current?.page === page.id ? ws.job.current.stage : undefined}
-              onOpen={() => onOpenPage(page.id)}
-              onMenu={() => setMenu(page)}
-            />
-          ))}
-        </ul>
+        <div className="flex flex-col gap-3 pt-1">
+          {webtoon && (
+            <div className="flex items-center justify-between gap-2 rounded-group bg-grouped-cell px-3 py-2 text-[13px]">
+              <span className="font-medium text-fg">{plural(pages.length, "slice")}</span>
+              <button
+                type="button"
+                className="cursor-pointer rounded-pill bg-surface px-2.5 py-1 text-xs font-medium text-brand active:opacity-70"
+                onClick={() => setShowSlices(false)}
+              >
+                Stitched view
+              </button>
+            </div>
+          )}
+          <ul className="grid grid-cols-3 gap-x-3 gap-y-4" aria-label="Pages">
+            {pages.map((page, index) => (
+              <PageTile
+                key={page.id}
+                page={page}
+                number={index + 1}
+                projectId={project.id}
+                stage={running && ws.job?.current?.page === page.id ? ws.job.current.stage : undefined}
+                onOpen={() => onOpenPage(page.id)}
+                onMenu={() => setMenu(page)}
+              />
+            ))}
+          </ul>
+        </div>
       )}
       <input
         ref={upload}

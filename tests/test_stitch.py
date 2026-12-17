@@ -217,3 +217,163 @@ def test_format_reaches_the_proto_and_back():
 
     value = ProjectFormat(kind="webtoon", stitch=StitchSettings(height=1200, sensitivity=0, detect=False))
     assert convert.format_from_proto(convert.format_to_proto(value)) == value
+
+
+def test_chunked_row_activity_matches_full_strip(monkeypatch):
+    import numpy as np
+    from urakatsu.pipeline import stitch as stitch_mod
+
+    gutters = [(40, 80), (150, 210), (320, 390)]
+    strip = strip_with_gutters(500, gutters)
+    settings = StitchSettings(sensitivity=90, margin=12)
+
+    quiet_large, busy_large = stitch_mod.row_activity(strip, settings)
+    monkeypatch.setattr(stitch_mod, "ACTIVITY_CHUNK_ROWS", 64)
+    quiet_chunked, busy_chunked = stitch_mod.row_activity(strip, settings)
+
+    assert np.array_equal(quiet_chunked, quiet_large)
+    assert np.array_equal(busy_chunked, busy_large)
+
+
+def test_manual_cuts_slice_strip_at_exact_coordinates():
+    from urakatsu.pipeline.stitch import normalize_cuts
+
+    assert normalize_cuts(1800, [900, 300, 900, -5, 1800, 2500]) == [0, 300, 900, 1800]
+    strip = strip_with_gutters(1800, [(560, 640)])
+    slices = restitch([strip], cuts=[420, 1250])
+    assert [s.height for s in slices] == [420, 830, 550]
+    # Empty cuts list merges the whole strip into one single slice.
+    merged = restitch([strip.crop((0, 0, WIDTH, 900)), strip.crop((0, 900, WIDTH, 1800))], cuts=[])
+    assert len(merged) == 1 and merged[0].height == 1800
+
+
+def test_raw_sources_are_preserved_across_repeated_restitches(tmp_path):
+    store = ProjectStore(tmp_path)
+    project = store.create("p")
+    store.set_format(project, ProjectFormat(kind="webtoon", stitch=StitchSettings(height=600)))
+
+    strip = strip_with_gutters(1800, [(560, 640), (1230, 1300)])
+    # Lossy JPEG inputs: without raw_sources preservation, repeated restitches would re-encode WebP -> WebP.
+    jpegs = []
+    for i in range(3):
+        buf = io.BytesIO()
+        strip.crop((0, i * 600, WIDTH, (i + 1) * 600)).save(buf, format="JPEG", quality=92)
+        jpegs.append((f"{i + 1}.jpg", buf.getvalue()))
+
+    chapter_id = store.import_chapter(project, "Ep 1", jpegs)
+    snap1 = store.session(project).snapshot()
+    ch1 = chapters_of(snap1)[0]
+    assert len(ch1.raw_sources) == 3
+
+    # Manual cuts A -> manual cuts B -> manual cuts A again must yield byte-identical blobs.
+    store.restitch_chapter(project, chapter_id, cuts=[500, 1100])
+    snap_a1 = store.session(project).snapshot()
+    ch_a1 = chapters_of(snap_a1)[0]
+    assert ch_a1.raw_sources == ch1.raw_sources
+    blobs_a1 = [snap_a1.asset(p, "source").blob for p in ch_a1.pages]
+    assert [int(snap_a1.page(p).height) for p in ch_a1.pages] == [500, 600, 700]
+
+    store.restitch_chapter(project, chapter_id, cuts=[700, 1400])
+    store.restitch_chapter(project, chapter_id, cuts=[500, 1100])
+    snap_a2 = store.session(project).snapshot()
+    blobs_a2 = [snap_a2.asset(p, "source").blob for p in chapters_of(snap_a2)[0].pages]
+    assert blobs_a2 == blobs_a1
+
+
+def test_atomic_loose_batch_upload_for_webtoon_chapters(tmp_path):
+    from urakatsu.scene import Geometry, Region
+    from urakatsu.scene.components import RegionKinds
+
+    store = ProjectStore(tmp_path)
+    project = store.create("p")
+    store.set_format(project, ProjectFormat(kind="webtoon", stitch=StitchSettings(height=600)))
+
+    # 1. Single tall strip dropped into an empty webtoon chapter slices atomically in 1 commit.
+    tall = strip_with_gutters(1800, [(560, 640), (1230, 1300)])
+    rev_before = store.session(project).snapshot().revision
+    store.import_chapters(project, [], loose=[("strip.png", png(tall))])
+    snap = store.session(project).snapshot()
+    assert snap.revision == rev_before + 1
+    [chapter] = chapters_of(snap)
+    assert len(chapter.pages) == 3
+    assert len(chapter.raw_sources) == 1
+    assert sum(int(snap.page(p).height) for p in chapter.pages) == 1800
+
+    # Undo removes all slices in one step.
+    store.session(project).undo()
+    assert chapters_of(store.session(project).snapshot())[0].pages == []
+
+    # 2. Loose slices dropped into an unworked non-empty chapter stitch together seamlessly in 1 commit.
+    first_half = strip_with_gutters(900, [(560, 640)])
+    second_half = strip_with_gutters(900, [(300, 380)])
+    store.import_chapters(project, [], loose=[("1.png", png(first_half))])
+    rev_mid = store.session(project).snapshot().revision
+    store.import_chapters(project, [], loose=[("2.png", png(second_half))])
+    snap2 = store.session(project).snapshot()
+    assert snap2.revision == rev_mid + 1
+    [ch2] = chapters_of(snap2)
+    assert len(ch2.raw_sources) == 2
+    assert sum(int(snap2.page(p).height) for p in ch2.pages) == 1800
+
+    # 3. Loose slices appended to an already-worked chapter keep earlier worked pages intact.
+    first_page = ch2.pages[0]
+    edit = snap2.edit()
+    entity = edit.add_entity(first_page)
+    edit.set(entity, Region(kind=RegionKinds.TEXT))
+    edit.set(entity, Geometry.rectangle(10, 10, 40, 20))
+    store.session(project).commit(edit.finish())
+    existing_ids = list(ch2.pages)
+
+    extra = strip_with_gutters(1200, [(560, 640)])
+    store.import_chapters(project, [], loose=[("3.png", png(extra))])
+    snap3 = store.session(project).snapshot()
+    [ch3] = chapters_of(snap3)
+    assert ch3.pages[: len(existing_ids)] == existing_ids
+    assert len(ch3.pages) > len(existing_ids)
+    assert sum(int(snap3.page(p).height) for p in ch3.pages) == 3000
+
+
+@pytest.mark.asyncio
+async def test_http_manual_cuts_chapter_thumbnail_and_atomic_pages_upload(isolated_home):
+    import httpx
+    from urakatsu.service.app import build_app
+    from urakatsu.service.servicer import UrakatsuServicer
+    from urakatsu.service.workspace import Workspace
+
+    ws = Workspace(device="cpu")
+    app = build_app(ws, UrakatsuServicer(ws), serve_ui=False)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            project = (await client.post("/api/v1/projects", json={"name": "wt"})).json()
+            pid = project["id"]
+            cid = project["chapters"][0]["id"]
+            fmt = await client.put(f"/api/v1/projects/{pid}/format", json={"kind": "webtoon", "stitch": {"height": 600, "detect": False}})
+            assert fmt.status_code == 200
+
+            # Atomic loose upload through POST /pages in webtoon mode.
+            strip = strip_with_gutters(1800, [(560, 640), (1230, 1300)])
+            files = [
+                ("files", ("01.png", png(strip.crop((0, 0, WIDTH, 900))), "image/png")),
+                ("files", ("02.png", png(strip.crop((0, 900, WIDTH, 1800))), "image/png")),
+            ]
+            uploaded = await client.post(f"/api/v1/projects/{pid}/pages", files=files, data={"chapter_id": cid})
+            assert uploaded.status_code == 201, uploaded.text
+            assert len(uploaded.json()) == 3
+
+            # Chapter stitched thumbnail endpoint returns a vertical JPEG preview.
+            thumb = await client.get(f"/api/v1/projects/{pid}/chapters/{cid}/thumbnail?v=1")
+            assert thumb.status_code == 200
+            assert thumb.headers["content-type"] == "image/jpeg"
+            img = Image.open(io.BytesIO(thumb.content))
+            assert img.width == 160 and img.height == 420
+
+            # Manual cut-line restitch endpoint slices at exact interior Y coordinates.
+            res = await client.post(
+                f"/api/v1/projects/{pid}/chapters/{cid}/restitch",
+                json={"cuts": [450, 1350], "strip_height": 1800},
+            )
+            assert res.status_code == 200, res.text
+            heights = [int(p["height"]) for p in res.json()["pages"]]
+            assert heights == [450, 900, 450]
+    finally:
+        await ws.close()

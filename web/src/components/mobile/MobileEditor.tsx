@@ -3,7 +3,7 @@
 // a glass toolbar, brush options above it while a brush is out, and Run. The inspector, the run
 // options and the chapter's pages open in sheets.
 
-import { Brush, Check, ChevronLeft, ChevronRight, Eraser, Eye, EyeOff, Layers, MousePointer2, Play, Redo2, SlidersHorizontal, Sparkles, Square, SquareDashed, Lasso, Type, Undo2, WandSparkles, type LucideIcon } from "lucide-react";
+import { Brush, Check, ChevronLeft, ChevronRight, Eraser, Eye, EyeOff, Layers, MousePointer2, Play, Redo2, Scissors, SlidersHorizontal, Sparkles, Square, SquareDashed, Lasso, Type, Undo2, WandSparkles, type LucideIcon } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { cn } from "cn";
@@ -37,6 +37,7 @@ const VIEWS: { value: ViewMode; label: string }[] = [
 export function MobileEditor({ onBack }: { onBack: () => void }) {
   const ws = useWorkspace();
   const project = ws.project!;
+  const webtoon = project.format?.kind === "webtoon";
   const page = currentPage(ws);
   const chapter = chapterOf(ws, ws.pageId);
   const [sheet, setSheet] = useState<"inspector" | "run" | "pages">();
@@ -66,8 +67,12 @@ export function MobileEditor({ onBack }: { onBack: () => void }) {
               aria-label="Pages in this chapter"
               onClick={() => setSheet("pages")}
             >
-              <span className="max-w-full truncate text-[15px] font-semibold tabular-nums">{index >= 0 ? `${index + 1} of ${order.length}` : page?.name}</span>
-              <span className="max-w-full truncate text-[11px] text-fg-2">{chapter?.name}</span>
+              <span className="max-w-full truncate text-[15px] font-semibold tabular-nums">
+                {webtoon ? (chapter?.name ?? page?.name) : index >= 0 ? `${index + 1} of ${order.length}` : page?.name}
+              </span>
+              <span className="max-w-full truncate text-[11px] text-fg-2">
+                {webtoon ? `Stitched · ${order.length} ${order.length === 1 ? "slice" : "slices"}` : chapter?.name}
+              </span>
             </button>
             <BarIcon label="Next page" disabled={!next} onClick={() => next && ws.selectPage(next)}>
               <ChevronRight size={20} />
@@ -123,6 +128,17 @@ export function MobileEditor({ onBack }: { onBack: () => void }) {
             <ToggleChip on={ws.showBlocks} icon={ws.showBlocks ? Eye : EyeOff} label="Text frames" onClick={() => ws.toggleOverlay("blocks")} />
             <ToggleChip on={ws.showRegions} icon={Layers} label="Balloons and panels" onClick={() => ws.toggleOverlay("regions")} />
           </div>
+          {webtoon && (
+            <ToggleChip
+              on={ws.adjustingCuts}
+              icon={Scissors}
+              label={ws.adjustingCuts ? "Done adjusting cuts" : "Adjust stitch cut lines"}
+              onClick={() => {
+                ws.setAdjustingCuts(!ws.adjustingCuts);
+                setSheet(undefined);
+              }}
+            />
+          )}
         </div>
         <div className="flex min-h-0 flex-1 flex-col pb-[var(--safe-bottom)]">
           <RightPanel />
