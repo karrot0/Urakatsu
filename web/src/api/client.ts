@@ -81,43 +81,62 @@ export function saveBlob(blob: Blob, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
-/** One page as rendered (translation typeset), named after the page: "012.jpg" saves as "012.png". */
-export async function exportPage(projectId: string, page: Page): Promise<void> {
-  const response = await fetch(assetHref(projectId, page.id, "render", pageVersion(page)));
-  if (!response.ok) throw new Error(`Export failed: ${response.status} ${response.statusText}`);
-  const stem = page.name.trim().replace(/\.[A-Za-z0-9]{1,5}$/, "").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_") || "page";
-  saveBlob(await response.blob(), `${stem}.png`);
+/** How a page is encoded when it is exported as an image. AVIF and JPEG XL are the smallest; JPEG and WebP the most widely read. */
+export type ImageFormat = "png" | "jpeg" | "webp" | "avif" | "jxl";
+
+export const IMAGE_FORMATS: Record<ImageFormat, { label: string; extension: string }> = {
+  png: { label: "PNG", extension: "png" },
+  jpeg: { label: "JPEG", extension: "jpg" },
+  webp: { label: "WebP", extension: "webp" },
+  avif: { label: "AVIF", extension: "avif" },
+  jxl: { label: "JPEG XL", extension: "jxl" },
+};
+
+const fileStem = (page: Page) => page.name.trim().replace(/\.[A-Za-z0-9]{1,5}$/, "").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_") || "page";
+
+/** One page as rendered (translation typeset), named after the page: "012.jpg" saves as "012.png" (or `.avif` and so on). */
+export async function exportPage(projectId: string, page: Page, image: ImageFormat = "png"): Promise<void> {
+  if (image === "png") {
+    const response = await fetch(assetHref(projectId, page.id, "render", pageVersion(page)));
+    if (!response.ok) throw new Error(`Export failed: ${response.status} ${response.statusText}`);
+    return saveBlob(await response.blob(), `${fileStem(page)}.png`);
+  }
+  const { blob } = await download(`/api/v1/projects/${projectId}/pages/${page.id}/export?format=${image}`, "");
+  saveBlob(blob, `${fileStem(page)}.${IMAGE_FORMATS[image].extension}`);
 }
 
 /** A page as a layered Photoshop file: the art, cleanup and brush layers, and each text block as its own layer. */
 export async function exportPagePsd(projectId: string, page: Page): Promise<void> {
-  const stem = page.name.trim().replace(/\.[A-Za-z0-9]{1,5}$/, "").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_") || "page";
+  const stem = fileStem(page);
   const { blob, filename } = await download(`/api/v1/projects/${projectId}/pages/${page.id}/export?format=psd`, `${stem}.psd`);
   saveBlob(blob, filename);
 }
 
-/** How chapters export: comic book, folder of PNGs, one long strip, or layered Photoshop files (in a .zip). */
+/** How chapters export: comic book, folder of images, one long strip, or layered Photoshop files (in a .zip). */
 export type ChapterFormat = "cbz" | "zip" | "strip" | "psd";
 
-/** A chapter's rendered pages as one archive (or one long strip PNG), with the file name the server chose. */
-export function exportChapter(projectId: string, chapterId: string, format: ChapterFormat): Promise<{ blob: Blob; filename: string }> {
-  return download(`/api/v1/projects/${projectId}/chapters/${chapterId}/export?format=${format}`, `chapter.${format === "strip" ? "png" : format === "psd" ? "zip" : format}`);
+const imageQuery = (image: ImageFormat) => (image === "png" ? "" : `&image=${image}`);
+const archiveName = (format: ChapterFormat, image: ImageFormat) => (format === "strip" ? IMAGE_FORMATS[image].extension : format === "psd" ? "zip" : format);
+
+/** A chapter's rendered pages as one archive (or one long strip image), with the file name the server chose. `image` is how each page is encoded. */
+export function exportChapter(projectId: string, chapterId: string, format: ChapterFormat, image: ImageFormat = "png"): Promise<{ blob: Blob; filename: string }> {
+  return download(`/api/v1/projects/${projectId}/chapters/${chapterId}/export?format=${format}${imageQuery(image)}`, `chapter.${archiveName(format, image)}`);
 }
 
 /**
  * Chapters exported together: one chapter as `exportChapter` saves it, several as one ZIP named after
- * the project with a `.cbz`, a folder of images or a strip `.png` per chapter.
+ * the project with a `.cbz`, a folder of images or a strip image per chapter.
  */
-export function exportChapters(projectId: string, chapterIds: string[], format: ChapterFormat): Promise<{ blob: Blob; filename: string }> {
-  if (chapterIds.length === 1) return exportChapter(projectId, chapterIds[0], format);
-  const query = new URLSearchParams([["format", format], ...chapterIds.map((id) => ["chapter", id])]);
+export function exportChapters(projectId: string, chapterIds: string[], format: ChapterFormat, image: ImageFormat = "png"): Promise<{ blob: Blob; filename: string }> {
+  if (chapterIds.length === 1) return exportChapter(projectId, chapterIds[0], format, image);
+  const query = new URLSearchParams([["format", format], ...(image === "png" ? [] : [["image", image]]), ...chapterIds.map((id) => ["chapter", id])]);
   return download(`/api/v1/projects/${projectId}/export?${query}`, "chapters.zip");
 }
 
-/** Pages picked in the sidebar as one archive (or one long strip PNG), in project order. */
-export function exportPages(projectId: string, pageIds: string[], format: ChapterFormat): Promise<{ blob: Blob; filename: string }> {
-  const query = new URLSearchParams([["format", format], ...pageIds.map((id) => ["page", id])]);
-  return download(`/api/v1/projects/${projectId}/export?${query}`, `pages.${format === "strip" ? "png" : format === "psd" ? "zip" : format}`);
+/** Pages picked in the sidebar as one archive (or one long strip image), in project order. */
+export function exportPages(projectId: string, pageIds: string[], format: ChapterFormat, image: ImageFormat = "png"): Promise<{ blob: Blob; filename: string }> {
+  const query = new URLSearchParams([["format", format], ...(image === "png" ? [] : [["image", image]]), ...pageIds.map((id) => ["page", id])]);
+  return download(`/api/v1/projects/${projectId}/export?${query}`, `pages.${archiveName(format, image)}`);
 }
 
 async function download(url: string, fallback: string): Promise<{ blob: Blob; filename: string }> {

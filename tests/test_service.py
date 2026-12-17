@@ -803,3 +803,39 @@ async def test_selected_pages_remove_in_one_undo_step(workspace):
         response = await client.post(f"/api/v1/projects/{project}/pages/remove", json={"page_ids": ids[:2]})
         assert response.status_code == 200
     assert [p.id for p in workspace.project_view(project).pages] == ids[2:]
+
+
+@pytest.mark.parametrize("image", ["jpeg", "webp", "avif", "jxl"])
+async def test_pages_export_as_avif_jpeg_xl_and_other_image_formats(workspace, image):
+    import zipfile
+
+    from urakatsu.core import codecs
+    from urakatsu.pipeline.projects import DEFAULT_CHAPTER_ID
+
+    extension = codecs.EXPORT_FORMATS[image][1]
+    project = workspace.create_project("Series").id
+    first = workspace.add_page(project, "a.png", page_png()).id
+    workspace.add_page(project, "b.png", page_png())
+
+    data, name = workspace.export_page(project, first, image, 80)
+    assert name == f"a.{extension}"
+    assert codecs.open_page(data).format == codecs.EXPORT_FORMATS[image][0]
+
+    archive, _ = workspace.export_chapter(project, DEFAULT_CHAPTER_ID, "zip", image)
+    with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+        assert zf.namelist() == [f"0001_a.{extension}", f"0002_b.{extension}"]
+        assert codecs.open_page(zf.read(zf.namelist()[0])).format == codecs.EXPORT_FORMATS[image][0]
+    nested, _ = workspace.export_chapters(project, [DEFAULT_CHAPTER_ID], "zip", image)
+    assert zipfile.ZipFile(io.BytesIO(nested)).namelist()[0].endswith(f".{extension}")
+    picked, name = workspace.export_pages(project, [first], "strip", image)
+    assert name.endswith(f".{extension}") and codecs.open_page(picked).format == codecs.EXPORT_FORMATS[image][0]
+
+    app = build_app(workspace, UrakatsuServicer(workspace), serve_ui=False)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/api/v1/projects/{project}/pages/{first}/export", params={"format": image, "quality": 70})
+        assert response.status_code == 200, response.text
+        assert response.headers["content-type"] == codecs.EXPORT_FORMATS[image][2]
+        assert f"a.{extension}" in response.headers["content-disposition"]
+        assert (await client.get(f"/api/v1/projects/{project}/pages/{first}/export", params={"format": "gif"})).status_code == 400
+        bad = await client.get(f"/api/v1/projects/{project}/chapters/{DEFAULT_CHAPTER_ID}/export", params={"image": "gif"})
+        assert bad.status_code == 400

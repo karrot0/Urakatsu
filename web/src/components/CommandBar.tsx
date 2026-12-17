@@ -24,7 +24,7 @@ import { useMemo, useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { describeError, exportChapters, exportPage, exportPagePsd, exportPages, saveBlob, type ChapterFormat } from "../api/client";
+import { describeError, exportChapters, exportPage, exportPagePsd, exportPages, IMAGE_FORMATS, saveBlob, type ChapterFormat, type ImageFormat } from "../api/client";
 import { Input } from "@/components/ui/input";
 import { cn } from "cn";
 import type { Config, TranslationModel } from "../gen/urakatsu/v1/urakatsu_pb";
@@ -144,14 +144,14 @@ function ExportMenu({ variant }: { variant: "default" | "outline" }) {
       setExporting(false);
     }
   };
-  const exportAs = (format: ChapterFormat) =>
+  const exportAs = (format: ChapterFormat, image: ImageFormat = "png") =>
     save(async () => {
-      const { blob, filename } = await exportChapters(ws.project!.id, group.map((c) => c.id), format);
+      const { blob, filename } = await exportChapters(ws.project!.id, group.map((c) => c.id), format, image);
       saveBlob(blob, filename);
     });
-  const exportPicked = (format: ChapterFormat) =>
+  const exportPicked = (format: ChapterFormat, image: ImageFormat = "png") =>
     save(async () => {
-      const { blob, filename } = await exportPages(ws.project!.id, pages, format);
+      const { blob, filename } = await exportPages(ws.project!.id, pages, format, image);
       saveBlob(blob, filename);
     });
 
@@ -179,6 +179,8 @@ function ExportMenu({ variant }: { variant: "default" | "outline" }) {
           <DropdownMenuGroup>
             <DropdownMenuLabel className="truncate">Export {pages.length} selected pages</DropdownMenuLabel>
             <DropdownMenuItem onClick={() => void exportPicked("zip")}>Images (.zip)</DropdownMenuItem>
+            <DropdownMenuItem onClick={() => void exportPicked("zip", "avif")}>AVIF images (.zip)</DropdownMenuItem>
+            <DropdownMenuItem onClick={() => void exportPicked("zip", "jxl")}>JPEG XL images (.zip)</DropdownMenuItem>
             <DropdownMenuItem onClick={() => void exportPicked("cbz")}>Comic book (.cbz)</DropdownMenuItem>
             {webtoon && <DropdownMenuItem onClick={() => void exportPicked("strip")}>Long strip (.png)</DropdownMenuItem>}
             <DropdownMenuItem onClick={() => void exportPicked("psd")}>Photoshop layers (.psd in a .zip)</DropdownMenuItem>
@@ -186,7 +188,11 @@ function ExportMenu({ variant }: { variant: "default" | "outline" }) {
         ) : page && (
           <DropdownMenuGroup>
             <DropdownMenuLabel className="truncate">Export page · {page.name}</DropdownMenuLabel>
-            <DropdownMenuItem onClick={() => void save(() => exportPage(ws.project!.id, page))}>Image (.png)</DropdownMenuItem>
+            {(Object.keys(IMAGE_FORMATS) as ImageFormat[]).map((image) => (
+              <DropdownMenuItem key={image} onClick={() => void save(() => exportPage(ws.project!.id, page, image))}>
+                Image (.{IMAGE_FORMATS[image].extension})
+              </DropdownMenuItem>
+            ))}
             <DropdownMenuItem onClick={() => void save(() => exportPagePsd(ws.project!.id, page))}>Photoshop layers (.psd)</DropdownMenuItem>
           </DropdownMenuGroup>
         )}
@@ -197,6 +203,8 @@ function ExportMenu({ variant }: { variant: "default" | "outline" }) {
               <DropdownMenuLabel className="truncate" title={group.map((c) => c.name).join("\n")}>
                 {group.length > 1 ? `Export ${group.length} selected chapters · one .zip` : `Export chapter · ${group[0].name}`}
               </DropdownMenuLabel>
+              <DropdownMenuItem onClick={() => void exportAs("zip", "avif")}>{group.length > 1 ? "Folders of AVIF images" : "AVIF images (.zip)"}</DropdownMenuItem>
+              <DropdownMenuItem onClick={() => void exportAs("zip", "jxl")}>{group.length > 1 ? "Folders of JPEG XL images" : "JPEG XL images (.zip)"}</DropdownMenuItem>
               <DropdownMenuItem onClick={() => void exportAs("cbz")}>{group.length > 1 ? "Comic books (.cbz)" : "Comic book (.cbz)"}</DropdownMenuItem>
               <DropdownMenuItem onClick={() => void exportAs("zip")}>{group.length > 1 ? "Folders of images" : "Images (.zip)"}</DropdownMenuItem>
               {webtoon && <DropdownMenuItem onClick={() => void exportAs("strip")}>{group.length > 1 ? "Long strips (.png)" : "Long strip (.png)"}</DropdownMenuItem>}

@@ -37,7 +37,7 @@ const stem = (name: string) => name.replace(/\.[^.]+$/, "").toLowerCase();
 function pickImages(multiple: boolean, onPick: (files: File[]) => void) {
   const input = document.createElement("input");
   input.type = "file";
-  input.accept = "image/*";
+  input.accept = "image/*,.avif,.jxl";
   input.multiple = multiple;
   input.hidden = true;
   // In the document: iOS Safari does not report a choice on a detached input.

@@ -15,6 +15,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Upload
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from urakatsu.core import codecs
 from urakatsu.core.config import PipelineConfig, home
 from urakatsu.core.stage import Operation, Stage
 from urakatsu.pipeline.scope import Bounds
@@ -226,27 +227,33 @@ def api_router(ws: Workspace) -> APIRouter:
         disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"
         return Response(content=data, media_type=media, headers={"content-disposition": disposition})
 
+    def archive_type(format: str, image: str) -> str:
+        strip = codecs.EXPORT_FORMATS.get(image, codecs.EXPORT_FORMATS["png"])[2]
+        return {"cbz": "application/vnd.comicbook+zip", "strip": strip}.get(format, "application/zip")
+
     @router.get("/projects/{project_id}/chapters/{chapter_id}/export")
-    def export_chapter(project_id: str, chapter_id: str, format: str = "cbz"):
-        data, filename = guard(ws.export_chapter, project_id, chapter_id, format)
-        return attachment(data, filename, {"cbz": "application/vnd.comicbook+zip", "strip": "image/png"}.get(format, "application/zip"))
+    def export_chapter(project_id: str, chapter_id: str, format: str = "cbz", image: str = "png", quality: int = codecs.DEFAULT_QUALITY):
+        """``image`` (png, jpeg, webp, avif or jxl) at ``quality`` is how each page is encoded."""
+        data, filename = guard(ws.export_chapter, project_id, chapter_id, format, image, quality)
+        return attachment(data, filename, archive_type(format, image))
 
     @router.get("/projects/{project_id}/pages/{page_id}/export")
-    def export_page(project_id: str, page_id: str, format: str = "psd"):
-        """One page as a layered Photoshop file (``Workspace.export_page``)."""
-        data, filename = guard(ws.export_page, project_id, page_id, format)
-        return attachment(data, filename, "image/vnd.adobe.photoshop")
+    def export_page(project_id: str, page_id: str, format: str = "psd", quality: int = codecs.DEFAULT_QUALITY):
+        """One page as a layered Photoshop file, or flattened as png, jpeg, webp, avif or jxl
+        (``Workspace.export_page``)."""
+        data, filename = guard(ws.export_page, project_id, page_id, format, quality)
+        return attachment(data, filename, codecs.EXPORT_FORMATS[format][2] if format in codecs.EXPORT_FORMATS else "image/vnd.adobe.photoshop")
 
     @router.get("/projects/{project_id}/export")
-    def export_chapters(project_id: str, chapter: list[str] = Query(default=[]), page: list[str] = Query(default=[]), format: str = "cbz"):
+    def export_chapters(project_id: str, chapter: list[str] = Query(default=[]), page: list[str] = Query(default=[]), format: str = "cbz", image: str = "png", quality: int = codecs.DEFAULT_QUALITY):
         """Several chapters in one ZIP (``Workspace.export_chapters``): ``?chapter=a&chapter=b``;
         or selected pages as one archive (``Workspace.export_pages``): ``?page=a&page=b``."""
         if page and not chapter:
-            data, filename = guard(ws.export_pages, project_id, page, format)
-            return attachment(data, filename, {"cbz": "application/vnd.comicbook+zip", "strip": "image/png"}.get(format, "application/zip"))
+            data, filename = guard(ws.export_pages, project_id, page, format, image, quality)
+            return attachment(data, filename, archive_type(format, image))
         if not chapter:
             raise HTTPException(400, "name at least one chapter or page to export")
-        data, filename = guard(ws.export_chapters, project_id, chapter, format)
+        data, filename = guard(ws.export_chapters, project_id, chapter, format, image, quality)
         return attachment(data, filename, "application/zip")
 
     @router.post("/projects/{project_id}/chapters/{chapter_id}/restitch")

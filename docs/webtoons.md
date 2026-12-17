@@ -74,7 +74,8 @@ stored as WebP at quality 95.
 ## Export
 
 Besides the CBZ and ZIP exports, a webtoon chapter's export menu has **Long strip (.png)**: the
-chapter's rendered pages joined into one image.
+chapter's rendered pages joined into one image (the API can write it as AVIF or JPEG XL too, see
+[Image formats](app.md#image-formats)).
 
 On [Komga](komga.md), a webtoon project's books say `<Format>Webtoon</Format>` in their
 `ComicInfo.xml`, and a series Urakatsu creates is set to Komga's webtoon (vertical) reading

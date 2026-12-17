@@ -52,7 +52,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type HTMLAttri
 
 import { Button } from "@/components/ui/button";
 import { cn } from "cn";
-import { assetHref, assetVersion, describeError, exportChapters, exportPage, exportPagePsd, saveBlob, type ChapterFormat } from "../api/client";
+import { assetHref, assetVersion, describeError, exportChapters, exportPage, exportPagePsd, IMAGE_FORMATS, saveBlob, type ChapterFormat, type ImageFormat } from "../api/client";
 import { PAGE_ACCEPT } from "../api/imports";
 import { chapterNumber, sources, type LinkView, type LinkedChapter } from "../api/sources";
 import type { Page, Project } from "../gen/urakatsu/v1/urakatsu_pb";
@@ -828,11 +828,11 @@ function ChapterItem({
 
   const [exporting, setExporting] = useState<string>();
   /** Renders every page with its translation and saves the archive (every selected chapter when this one is picked). */
-  const exportAs = async (format: ChapterFormat) => {
+  const exportAs = async (format: ChapterFormat, image: ImageFormat = "png") => {
     if (!ws.project) return;
     setExporting(format);
     try {
-      const { blob, filename } = await exportChapters(ws.project.id, group, format);
+      const { blob, filename } = await exportChapters(ws.project.id, group, format, image);
       saveBlob(blob, filename);
     } catch (error) {
       ws.reportError(describeError(error));
@@ -911,7 +911,7 @@ function ChapterItem({
                     {exporting ? <LoaderCircle size={14} className="animate-spin motion-reduce:animate-none" /> : <FileDown size={14} />}
                   </Button>
                 }
-                actions={exportActions(webtoon, group.length, (format) => void exportAs(format))}
+                actions={exportActions(webtoon, group.length, (format, image) => void exportAs(format, image))}
               />
             )}
             {webtoon && items.length > 0 && (
@@ -1026,11 +1026,15 @@ function ChapterRowView({
 
 
 /** The export formats for one chapter or several (several save as one ZIP of them). */
-function exportActions(webtoon: boolean, count: number, exportAs: (format: ChapterFormat) => void) {
+function exportActions(webtoon: boolean, count: number, exportAs: (format: ChapterFormat, image?: ImageFormat) => void) {
   const several = count > 1;
   return [
     { label: several ? `${count} comic books (.cbz) in a .zip` : "Comic book (.cbz)", onSelect: () => exportAs("cbz") },
     { label: several ? `${count} folders of images (.zip)` : "Images (.zip)", onSelect: () => exportAs("zip") },
+    ...(["avif", "jxl"] as const).map((image) => ({
+      label: several ? `${count} folders of ${IMAGE_FORMATS[image].label} images (.zip)` : `${IMAGE_FORMATS[image].label} images (.zip)`,
+      onSelect: () => exportAs("zip", image),
+    })),
     ...(webtoon ? [{ label: several ? `${count} long strips (.png) in a .zip` : "Long strip (.png)", onSelect: () => exportAs("strip") }] : []),
     { label: "Photoshop layers (.psd in a .zip)", onSelect: () => exportAs("psd") },
   ];
@@ -1050,10 +1054,10 @@ function SelectionBar() {
   const active = pages.length > 1 || chapters.length > 0;
   const clear = () => (chapters.length ? ws.clearChapterSelection() : ws.pageId && ws.selectPage(ws.pageId));
   const [exporting, setExporting] = useState(false);
-  const exportAs = async (format: ChapterFormat) => {
+  const exportAs = async (format: ChapterFormat, image: ImageFormat = "png") => {
     setExporting(true);
     try {
-      const { blob, filename } = await exportChapters(ws.project!.id, chapters.map((c) => c.id), format);
+      const { blob, filename } = await exportChapters(ws.project!.id, chapters.map((c) => c.id), format, image);
       saveBlob(blob, filename);
     } catch (error) {
       ws.reportError(describeError(error));
@@ -1102,7 +1106,7 @@ function SelectionBar() {
               {exporting ? <LoaderCircle size={14} className="animate-spin motion-reduce:animate-none" /> : <FileDown size={14} />}
             </Button>
           }
-          actions={exportActions(ws.project?.format?.kind === "webtoon", chapters.length, (format) => void exportAs(format))}
+          actions={exportActions(ws.project?.format?.kind === "webtoon", chapters.length, (format, image) => void exportAs(format, image))}
         />
       )}
       {!chapters.length && pages.length > 1 && (
@@ -1157,10 +1161,10 @@ const PageItem = memo(function PageItem({
   };
   const inSelection = selectionCount > 0;
   const [exporting, setExporting] = useState(false);
-  const exportPng = async (psd = false) => {
+  const exportPng = async (psd = false, image: ImageFormat = "png") => {
     setExporting(true);
     try {
-      await (psd ? exportPagePsd : exportPage)(projectId, page);
+      await (psd ? exportPagePsd(projectId, page) : exportPage(projectId, page, image));
     } catch (error) {
       live().reportError(describeError(error));
     } finally {
@@ -1185,7 +1189,11 @@ const PageItem = memo(function PageItem({
               swapSources(pages, ws.swapPageSources, ws.reportError);
             },
           },
-          { label: "Export as PNG", disabled: exporting, onSelect: () => void exportPng() },
+          ...(Object.keys(IMAGE_FORMATS) as ImageFormat[]).map((image) => ({
+            label: `Export as ${IMAGE_FORMATS[image].label}`,
+            disabled: exporting,
+            onSelect: () => void exportPng(false, image),
+          })),
           { label: "Export as PSD (layers)", disabled: exporting, onSelect: () => void exportPng(true) },
           { label: inSelection ? `Remove ${selectionCount} pages` : "Remove page", danger: true, disabled, onSelect: () => void remove() },
         ]}

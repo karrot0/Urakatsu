@@ -86,6 +86,22 @@ the network server never serves `/api/v1/server`.
 `python -m urakatsu.desktop --background` starts the app minimized, or does nothing when it is
 already open; the wake task of a scheduled automation runs it ([Automations](automations.md)).
 
+## Image formats
+
+Pages import from PNG, JPEG, WebP, BMP, GIF, TIFF, **AVIF** and **JPEG XL** (`.avif`, `.jxl`),
+loose, in folders and inside ZIP or CBZ archives. AVIF and JPEG XL pages are stored as PNG, since
+the editor and the models read pixels, not codecs.
+
+Exports write pages as PNG by default. A page's export menu also offers JPEG, WebP, AVIF and
+JPEG XL, and a chapter or a page selection can export **AVIF images (.zip)** or **JPEG XL images
+(.zip)**. Over the HTTP API the export routes take `image=png|jpeg|webp|avif|jxl` and
+`quality=1..100` (default 90, as for JPEG and WebP; PNG ignores it, JPEG XL at 100 is lossless),
+and `GET /api/v1/projects/{id}/pages/{page}/export?format=avif` exports one page.
+
+AVIF is built into Pillow (11.3 or later). JPEG XL uses the `pillow-jxl-plugin` package, loaded
+the first time a `.jxl` page is read or written; without it only JPEG XL fails, with a message
+saying so.
+
 ## Building it
 
 ```bash

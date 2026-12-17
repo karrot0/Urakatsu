@@ -12,11 +12,11 @@ export interface Incoming {
 /** What pages can come from: a file picker (with or without `webkitdirectory`), a paste, or a drop. */
 export type PageSource = FileList | File[] | DataTransfer;
 
-const IMAGE = /\.(png|jpe?g|jfif|webp|bmp|gif|tiff?|avif)$/i;
+const IMAGE = /\.(png|jpe?g|jfif|webp|bmp|gif|tiff?|avif|jxl)$/i;
 const ARCHIVE = /\.(zip|cbz)$/i;
 
-/** What the page pickers accept: images and comic archives. */
-export const PAGE_ACCEPT = "image/*,.zip,.cbz,application/zip,application/vnd.comicbook+zip";
+/** What the page pickers accept: images (AVIF and JPEG XL included, which not every browser names as image/*) and comic archives. */
+export const PAGE_ACCEPT = "image/*,.avif,.jxl,.zip,.cbz,application/zip,application/vnd.comicbook+zip";
 
 export const isArchive = (path: string) => ARCHIVE.test(path);
 const isImage = (item: Incoming) => item.file.type.startsWith("image/") || IMAGE.test(item.path);

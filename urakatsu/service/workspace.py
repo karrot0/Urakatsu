@@ -22,7 +22,7 @@ from PIL import Image
 from pydantic import BaseModel
 
 from urakatsu import __version__
-from urakatsu.core import files
+from urakatsu.core import codecs, files
 from urakatsu.core.config import PipelineConfig, home, load_config, save_config
 from urakatsu.core.errors import ProcessingError, ProjectBusy
 from urakatsu.core.progress import Progress, ProgressKind
@@ -354,25 +354,27 @@ class Workspace:
         self.store.rename_chapter(project_id, chapter_id, name)
         return self.project_view(project_id)
 
-    def export_chapter(self, project_id: str, chapter_id: str, format: str) -> tuple[bytes, str]:
+    def export_chapter(self, project_id: str, chapter_id: str, format: str, image: str = "png", quality: int = codecs.DEFAULT_QUALITY) -> tuple[bytes, str]:
         """A chapter's pages as rendered (translation typeset), in chapter order, packed as a
         comic book archive (``cbz``), a plain ``zip``, or stitched into one long ``strip`` PNG
         (webtoon readers); returns the file and its name.
 
         CBZ export: the :meth:`chapter_pages` entries, stored uncompressed
-        since PNG is already compressed.
+        since images are already compressed. ``image`` is the page format (``png``, ``jpeg``,
+        ``webp``, ``avif`` or ``jxl``; see ``urakatsu.core.codecs``) at ``quality``.
         """
         if format not in ("cbz", "zip", "strip", "psd"):
             raise ValueError("format must be cbz, zip, strip or psd")
+        _check_image(image)
         if format == "psd":
             chapter, pages = self.chapter_pages(project_id, chapter_id, psd=True)
             name = files.safe_stem(f"{self.store.name(project_id)} - {chapter.name}") or "chapter"
             return _zip(pages, deflate=True), f"{name} (PSD).zip"
-        chapter, pages = self.chapter_pages(project_id, chapter_id)
+        chapter, pages = self.chapter_pages(project_id, chapter_id, image=image, quality=quality)
         if format == "strip":
-            strip = stitch([Image.open(io.BytesIO(data)) for _, data in pages])
+            strip = stitch([codecs.open_page(data) for _, data in pages])
             name = files.safe_stem(f"{self.store.name(project_id)} - {chapter.name}") or "chapter"
-            return _png(strip), f"{name}.png"
+            return codecs.encode_page(strip, image, quality), f"{name}.{codecs.EXPORT_FORMATS[image][1]}"
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
             for name, data in pages:
@@ -380,14 +382,15 @@ class Workspace:
         name = files.safe_stem(f"{self.store.name(project_id)} - {chapter.name}") or "chapter"
         return buffer.getvalue(), f"{name}.{format}"
 
-    def export_chapters(self, project_id: str, chapter_ids: list[str], format: str) -> tuple[bytes, str]:
+    def export_chapters(self, project_id: str, chapter_ids: list[str], format: str, image: str = "png", quality: int = codecs.DEFAULT_QUALITY) -> tuple[bytes, str]:
         """Several chapters in one ZIP named after the project, each chapter as
-        :meth:`export_chapter` makes it: ``<chapter>.cbz``, a ``<chapter>/`` folder of PNGs
-        (``zip``), or ``<chapter>.png`` (``strip``). Chapters go in project order; empty ones
+        :meth:`export_chapter` makes it: ``<chapter>.cbz``, a ``<chapter>/`` folder of images
+        (``zip``), or ``<chapter>.png`` (``strip``); ``image`` and ``quality`` as there. Chapters go in project order; empty ones
         are skipped and named in the error if none is left. Importing the ZIP gives the
         chapters back (``urakatsu/pipeline/imports.py``)."""
         if format not in ("cbz", "zip", "strip", "psd"):
             raise ValueError("format must be cbz, zip, strip or psd")
+        _check_image(image)
         known = {ch.id: ch for ch in chapters_of(self.session(project_id).snapshot())}
         missing = [cid for cid in chapter_ids if cid not in known]
         if missing:
@@ -410,19 +413,20 @@ class Workspace:
                     name = f"{stem} ({n})"
                 taken.add(name.casefold())
                 if format in ("zip", "psd"):
-                    for page, data in self.chapter_pages(project_id, chapter_id, psd=format == "psd")[1]:
+                    for page, data in self.chapter_pages(project_id, chapter_id, psd=format == "psd", image=image, quality=quality)[1]:
                         archive.writestr(f"{name}/{page}", data)
                 else:
-                    data, _ = self.export_chapter(project_id, chapter_id, format)
-                    archive.writestr(f"{name}.{'png' if format == 'strip' else 'cbz'}", data)
+                    data, _ = self.export_chapter(project_id, chapter_id, format, image, quality)
+                    archive.writestr(f"{name}.{codecs.EXPORT_FORMATS[image][1] if format == 'strip' else 'cbz'}", data)
         return buffer.getvalue(), f"{files.safe_stem(project) or 'chapters'}.zip"
 
-    def export_pages(self, project_id: str, page_ids: list[str], format: str) -> tuple[bytes, str]:
+    def export_pages(self, project_id: str, page_ids: list[str], format: str, image: str = "png", quality: int = codecs.DEFAULT_QUALITY) -> tuple[bytes, str]:
         """Pages picked in the sidebar, in project order, packed as :meth:`export_chapter` packs a
         chapter: a ``cbz``, a ``zip`` of PNGs, one long ``strip`` PNG, or a ``psd`` ZIP of layered
         Photoshop files. Named ``<project> - <n> pages``."""
         if format not in ("cbz", "zip", "strip", "psd"):
             raise ValueError("format must be cbz, zip, strip or psd")
+        _check_image(image)
         snapshot = self.session(project_id).snapshot()
         order = [page_id for chapter in chapters_of(snapshot) for page_id in chapter.pages]
         missing = [page_id for page_id in page_ids if page_id not in set(order)]
@@ -431,28 +435,34 @@ class Workspace:
         wanted = [page_id for page_id in order if page_id in set(page_ids)]
         if not wanted:
             raise ValueError("name at least one page to export")
-        pages = self._numbered(project_id, wanted, snapshot, psd=format == "psd")
+        pages = self._numbered(project_id, wanted, snapshot, psd=format == "psd", image=image, quality=quality)
         name = files.safe_stem(f"{self.store.name(project_id)} - {len(wanted)} pages") or "pages"
         if format == "psd":
             return _zip(pages, deflate=True), f"{name} (PSD).zip"
         if format == "strip":
-            return _png(stitch([Image.open(io.BytesIO(data)) for _, data in pages])), f"{name}.png"
+            return codecs.encode_page(stitch([codecs.open_page(data) for _, data in pages]), image, quality), f"{name}.{codecs.EXPORT_FORMATS[image][1]}"
         return _zip(pages, deflate=False), f"{name}.{format}"
 
-    def chapter_pages(self, project_id: str, chapter_id: str, psd: bool = False) -> tuple[Chapter, list[tuple[str, bytes]]]:
-        """A chapter and its pages as rendered, in chapter order, as ``(file name, PNG)``:
-        ``0001_<page>.png``, numbered so any reader sorts them right. With ``psd``, layered
-        Photoshop files instead (``page_psd``)."""
+    def chapter_pages(
+        self, project_id: str, chapter_id: str, psd: bool = False, image: str = "png", quality: int = codecs.DEFAULT_QUALITY
+    ) -> tuple[Chapter, list[tuple[str, bytes]]]:
+        """A chapter and its pages as rendered, in chapter order, as ``(file name, image)``:
+        ``0001_<page>.png`` (or the ``image`` format's extension), numbered so any reader sorts
+        them right. With ``psd``, layered Photoshop files instead (``page_psd``)."""
         snapshot = self.session(project_id).snapshot()
         chapter = next((ch for ch in chapters_of(snapshot) if ch.id == chapter_id), None)
         if chapter is None:
             raise KeyError(f"chapter {chapter_id} does not exist")
         if not chapter.pages:
             raise ValueError(f"{chapter.name} has no pages to export")
-        return chapter, self._numbered(project_id, chapter.pages, snapshot, psd)
+        return chapter, self._numbered(project_id, chapter.pages, snapshot, psd, image, quality)
 
-    def _numbered(self, project_id: str, page_ids: list[str], snapshot: Snapshot, psd: bool) -> list[tuple[str, bytes]]:
-        """Pages as ``(0001_<page>.png, PNG)`` in the given order, or ``.psd`` layered files."""
+    def _numbered(
+        self, project_id: str, page_ids: list[str], snapshot: Snapshot, psd: bool, image: str = "png", quality: int = codecs.DEFAULT_QUALITY
+    ) -> list[tuple[str, bytes]]:
+        """Pages as ``(0001_<page>.png, PNG)`` in the given order (re-encoded as ``image`` when
+        that is not ``png``), or ``.psd`` layered files."""
+        extension = codecs.EXPORT_FORMATS[image][1]
         width = max(4, len(str(len(page_ids))))
         pages = []
         for index, page_id in enumerate(page_ids, start=1):
@@ -460,8 +470,15 @@ class Workspace:
             if psd:
                 pages.append((f"{index:0{width}d}_{label}.psd", self.page_psd(project_id, page_id, snapshot)))
             else:
-                pages.append((f"{index:0{width}d}_{label}.png", self.render(project_id, page_id, snapshot)))
+                pages.append((f"{index:0{width}d}_{label}.{extension}", self.page_image(project_id, page_id, image, quality, snapshot)))
         return pages
+
+    def page_image(self, project_id: str, page_id: str, image: str = "png", quality: int = codecs.DEFAULT_QUALITY, snapshot: Optional[Snapshot] = None) -> bytes:
+        """The page as rendered, encoded as ``image`` (``png``, ``jpeg``, ``webp``, ``avif`` or ``jxl``) at ``quality``."""
+        data = self.render(project_id, page_id, snapshot)
+        if image == "png":
+            return data
+        return codecs.encode_page(codecs.open_page(data), image, quality)
 
     def page_psd(self, project_id: str, page_id: str, snapshot: Optional[Snapshot] = None) -> bytes:
         """A page as a layered Photoshop file (``urakatsu.renderer.psd``): the art, cleanup and brush
@@ -472,10 +489,15 @@ class Workspace:
         frame, _ = self._drawn(project_id, page_id, snapshot)
         return frame_psd(frame)
 
-    def export_page(self, project_id: str, page_id: str, format: str) -> tuple[bytes, str]:
-        """One page as a layered ``psd`` (the PNG export is the ``render`` asset)."""
+    def export_page(self, project_id: str, page_id: str, format: str, quality: int = codecs.DEFAULT_QUALITY) -> tuple[bytes, str]:
+        """One page as a layered ``psd``, or flattened as ``png``, ``jpeg``, ``webp``, ``avif`` or
+        ``jxl`` at ``quality`` (the PNG is also the ``render`` asset)."""
+        if format in codecs.EXPORT_FORMATS:
+            snapshot = self.session(project_id).snapshot()
+            label = files.safe_stem(snapshot.page(page_id).label or "") or "page"
+            return self.page_image(project_id, page_id, format, quality, snapshot), f"{label}.{codecs.EXPORT_FORMATS[format][1]}"
         if format != "psd":
-            raise ValueError("format must be psd")
+            raise ValueError(f"format must be psd or one of {', '.join(codecs.EXPORT_FORMATS)}")
         snapshot = self.session(project_id).snapshot()
         label = files.safe_stem(snapshot.page(page_id).label or "") or "page"
         return self.page_psd(project_id, page_id, snapshot), f"{label}.psd"
@@ -1151,6 +1173,12 @@ def _zip(entries: list[tuple[str, bytes]], deflate: bool = False) -> bytes:
         for name, data in entries:
             archive.writestr(name, data)
     return buffer.getvalue()
+
+
+def _check_image(image: str) -> None:
+    if image not in codecs.EXPORT_FORMATS:
+        raise ValueError(f"image must be one of {', '.join(codecs.EXPORT_FORMATS)}")
+    codecs.require(image)
 
 
 def _png(image: Image.Image) -> bytes:

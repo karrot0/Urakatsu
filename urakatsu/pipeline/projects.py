@@ -33,7 +33,7 @@ from typing import Callable, Optional
 
 from PIL import Image
 
-from urakatsu.core import files
+from urakatsu.core import codecs, files
 from urakatsu.core.config import home
 from urakatsu.core.errors import ProjectBusy
 from urakatsu.core.results import LayoutDetections
@@ -499,7 +499,7 @@ def _normalize(data: bytes, lossless: bool = False) -> tuple[bytes, str, int, in
     With ``lossless``, a page that would be stored as PNG becomes lossless WebP when that is
     smaller (the same pixels); JPEG and WebP pages are left alone.
     """
-    image = Image.open(io.BytesIO(data))  # reads the header only
+    image = codecs.open_page(data)  # reads the header only; JPEG XL needs its plugin registered
     media_type = KEPT_FORMATS.get(image.format or "")
     if media_type and image.mode in ("RGB", "RGBA", "L") and image.getexif().get(EXIF_ORIENTATION, 1) == 1:
         if not (lossless and media_type == "image/png"):

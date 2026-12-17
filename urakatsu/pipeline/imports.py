@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
 ARCHIVE_SUFFIXES = frozenset({".zip", ".cbz"})
-IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".jfif", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".avif"})
+IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".jfif", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".avif", ".jxl"})
 # Archives nested deeper than this are skipped (a ZIP of CBZs is two levels).
 ARCHIVE_DEPTH = 3
 # What one import may unpack, against archives that expand without end.

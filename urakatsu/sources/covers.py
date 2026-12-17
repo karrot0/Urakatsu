@@ -22,6 +22,8 @@ from typing import Callable, Optional
 
 from PIL import Image as PILImage
 
+from urakatsu.core import codecs
+
 from .base import Image
 
 log = logging.getLogger(__name__)
@@ -112,7 +114,7 @@ class CoverCache:
 def shrink(image: Image) -> Image:
     """``image`` at tile size as WebP; the original when it is already small or Pillow cannot read it."""
     try:
-        picture = PILImage.open(io.BytesIO(image.data))
+        picture = codecs.open_page(image.data)
         if picture.width <= TILE[0] and picture.height <= TILE[1] and len(image.data) < 64 * 1024:
             return image
         picture.draft("RGB", TILE)  # JPEG decodes at a reduced scale directly
@@ -134,4 +136,8 @@ def _media_type(data: bytes) -> str:
         return "image/png"
     if data[:6] in (b"GIF87a", b"GIF89a"):
         return "image/gif"
+    if data[4:12] in (b"ftypavif", b"ftypavis"):
+        return "image/avif"
+    if data[:2] == b"\xff\x0a" or data[:12] == b"\x00\x00\x00\x0cJXL \r\n\x87\n":
+        return "image/jxl"
     return "application/octet-stream"
