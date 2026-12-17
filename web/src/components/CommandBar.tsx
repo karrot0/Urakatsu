@@ -197,7 +197,7 @@ function ExportMenu({ variant }: { variant: "default" | "outline" }) {
           </Button>
         }
       />
-      <DropdownMenuContent align="end" className="w-60">
+      <DropdownMenuContent align="end" className="max-h-[min(var(--available-height,640px),640px)] w-60">
         {pages.length > 1 ? (
           <DropdownMenuGroup>
             <DropdownMenuLabel className="truncate">Export {pages.length} selected pages</DropdownMenuLabel>

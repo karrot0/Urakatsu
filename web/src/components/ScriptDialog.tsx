@@ -39,12 +39,12 @@ export function openScriptDialog(options?: ScriptDialogOptions): void {
   openHost?.(options);
 }
 
-/** Project header icon button for proofreader script export & import. */
+/** Sidebar Chapters header icon button for proofreader script export & import. */
 export function ScriptButton() {
   return (
     <Tooltip content="Proofreader script (export & import)" side="bottom">
-      <Button variant="ghost" size="icon-sm" aria-label="Proofreader script" onClick={() => openScriptDialog({ tab: "export" })}>
-        <FileText size={16} />
+      <Button variant="ghost" size="icon-xs" aria-label="Proofreader script" onClick={() => openScriptDialog({ tab: "export" })}>
+        <FileText size={14} />
       </Button>
     </Tooltip>
   );

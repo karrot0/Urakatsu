@@ -405,6 +405,7 @@ export function Sidebar() {
               {showRemote ? <Eye size={14} /> : <EyeOff size={14} />}
             </Button>
           )}
+          <ScriptButton />
           <Button variant="ghost" size="icon-xs" title="New chapter" aria-label="New chapter" disabled={busy} onClick={() => void createChapter()}>
             <Plus size={14} />
           </Button>
@@ -591,7 +592,6 @@ function ProjectHead() {
         </span>
       )}
       <ProjectFormatButton />
-      <ScriptButton />
       {features.knowledge && <KnowledgeButton />}
       {features.komga && <KomgaButton />}
       {features.automations && <AutomationsButton />}
