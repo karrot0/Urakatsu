@@ -25,6 +25,8 @@ import { useMemo, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { describeError, exportChapters, exportPage, exportPagePsd, exportPages, IMAGE_FORMATS, saveBlob, type ChapterFormat, type ImageFormat } from "../api/client";
+import { exportScript, SCRIPT_FORMATS, type ScriptFormat } from "../api/scripts";
+import { openScriptDialog } from "./ScriptDialog";
 import { Input } from "@/components/ui/input";
 import { cn } from "cn";
 import type { Config, TranslationModel } from "../gen/urakatsu/v1/urakatsu_pb";
@@ -154,6 +156,27 @@ function ExportMenu({ variant }: { variant: "default" | "outline" }) {
       const { blob, filename } = await exportPages(ws.project!.id, pages, format, image);
       saveBlob(blob, filename);
     });
+  const exportScriptAs = (format: ScriptFormat) =>
+    save(async () => {
+      const options =
+        pages.length > 1
+          ? { format, pageIds: pages }
+          : group.length > 0
+            ? { format, chapterIds: group.map((c) => c.id) }
+            : page
+              ? { format, pageIds: [page.id] }
+              : { format };
+      const { blob, filename } = await exportScript(ws.project!.id, options);
+      saveBlob(blob, filename);
+    });
+  const scriptScopeLabel =
+    pages.length > 1
+      ? `Script · ${pages.length} selected pages`
+      : group.length > 1
+        ? `Script · ${group.length} selected chapters`
+        : group.length === 1
+          ? `Script · ${group[0].name}`
+          : "Script";
 
   return (
     <DropdownMenu>
@@ -212,6 +235,26 @@ function ExportMenu({ variant }: { variant: "default" | "outline" }) {
             </DropdownMenuGroup>
           </>
         )}
+        <DropdownMenuSeparator />
+        <DropdownMenuGroup>
+          <DropdownMenuLabel className="truncate">{scriptScopeLabel}</DropdownMenuLabel>
+          {(Object.keys(SCRIPT_FORMATS) as ScriptFormat[]).map((fmt) => (
+            <DropdownMenuItem key={fmt} onClick={() => void exportScriptAs(fmt)}>
+              {SCRIPT_FORMATS[fmt].label}
+            </DropdownMenuItem>
+          ))}
+          <DropdownMenuItem
+            onClick={() =>
+              openScriptDialog({
+                tab: "import",
+                chapterId: group.length === 1 ? group[0].id : undefined,
+                pageIds: pages.length > 1 ? pages : undefined,
+              })
+            }
+          >
+            Import proofread script…
+          </DropdownMenuItem>
+        </DropdownMenuGroup>
       </DropdownMenuContent>
     </DropdownMenu>
   );

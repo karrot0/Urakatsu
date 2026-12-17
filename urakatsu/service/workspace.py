@@ -42,7 +42,7 @@ from urakatsu.pipeline import (
     Request,
 )
 from urakatsu.core.results import LayoutDetections
-from urakatsu.pipeline import imports
+from urakatsu.pipeline import imports, scripts
 from urakatsu.pipeline.projects import chapters_of
 from urakatsu.pipeline.scope import Bounds
 from urakatsu.pipeline.stitch import ProjectFormat, stitch
@@ -501,6 +501,98 @@ class Workspace:
         snapshot = self.session(project_id).snapshot()
         label = files.safe_stem(snapshot.page(page_id).label or "") or "page"
         return self.page_psd(project_id, page_id, snapshot), f"{label}.psd"
+
+    # -- proofreader scripts -------------------------------------------------------------------------
+
+    def export_script(
+        self,
+        project_id: str,
+        format: str = "docx",
+        chapter_ids: Optional[list[str]] = None,
+        page_ids: Optional[list[str]] = None,
+        include_source: bool = True,
+    ) -> tuple[bytes, str, str]:
+        """Exports text blocks for selected chapters, selected pages, or the entire project as a
+        proofreader script (``.docx``, LabelPlus ``.txt``, or ``.json``). Returns ``(data, filename, media_type)``."""
+        fmt = scripts.normalize_format(format)
+        snapshot = self.session(project_id).snapshot()
+        chapters = chapters_of(snapshot)
+        order = [pid for ch in chapters for pid in ch.pages]
+        project_name = self.store.name(project_id)
+
+        if page_ids and not chapter_ids:
+            known = set(order)
+            missing = [pid for pid in page_ids if pid not in known]
+            if missing:
+                raise KeyError(f"page {missing[0]} does not exist")
+            wanted_set = set(page_ids)
+            selected = [pid for pid in order if pid in wanted_set]
+            if not selected:
+                raise ValueError("name at least one page to export")
+            if len(selected) == 1:
+                label = snapshot.page(selected[0]).label or "page"
+                stem = files.safe_stem(f"{project_name} - {label}") or "script"
+            else:
+                stem = files.safe_stem(f"{project_name} - {len(selected)} pages") or "script"
+        elif chapter_ids:
+            known_ch = {ch.id: ch for ch in chapters}
+            missing_ch = [cid for cid in chapter_ids if cid not in known_ch]
+            if missing_ch:
+                raise KeyError(f"chapter {missing_ch[0]} does not exist")
+            wanted_ch = [ch for ch in chapters if ch.id in set(chapter_ids)]
+            selected = [pid for ch in wanted_ch for pid in ch.pages]
+            if not selected:
+                raise ValueError("the selected chapters have no pages to export")
+            if len(wanted_ch) == 1:
+                stem = files.safe_stem(f"{project_name} - {wanted_ch[0].name}", extension=False) or "script"
+            else:
+                stem = files.safe_stem(project_name, extension=False) or "script"
+        else:
+            selected = order
+            if not selected:
+                raise ValueError("this project has no pages to export")
+            stem = files.safe_stem(project_name, extension=False) or "script"
+
+        doc = scripts.build_script_document(
+            snapshot=snapshot,
+            project_id=project_id,
+            project_name=project_name,
+            page_ids=selected,
+            target_language=self.config.translation.target_language,
+            include_source=include_source,
+        )
+        data = scripts.serialize_script(doc, fmt, include_source=include_source)
+        filename = f"{stem}.{scripts.SCRIPT_EXTENSIONS[fmt]}"
+        return data, filename, scripts.SCRIPT_MEDIA_TYPES[fmt]
+
+    def import_script(
+        self,
+        project_id: str,
+        data: bytes,
+        filename: Optional[str] = None,
+        format: Optional[str] = None,
+        chapter_id: Optional[str] = None,
+        page_ids: Optional[list[str]] = None,
+        dry_run: bool = False,
+    ) -> scripts.ScriptImportReport:
+        """Parses a proofreader script (``.docx``, LabelPlus ``.txt``, or ``.json``) and previews or
+        writes changed translations back in one undoable commit."""
+        if not dry_run:
+            self._idle(project_id)
+        session = self.session(project_id)
+        fmt, doc = scripts.parse_script(data, filename=filename, fmt=format)
+        report = scripts.apply_script(
+            session=session,
+            doc=doc,
+            fmt=fmt,
+            target_language=self.config.translation.target_language,
+            chapter_id=chapter_id,
+            page_ids=page_ids or None,
+            dry_run=dry_run,
+        )
+        if not dry_run and report.changed_blocks > 0:
+            self.store.touch(project_id)
+        return report
 
     def delete_chapter(self, project_id: str, chapter_id: str) -> ProjectView:
         self._idle(project_id)
