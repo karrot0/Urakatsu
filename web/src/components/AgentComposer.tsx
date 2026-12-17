@@ -1,7 +1,7 @@
 // The Agent tab's prompt box: an auto-growing message field with the open page as context,
 // a searchable model picker, what the agent may do (access), and one send / stop button.
 
-import { ArrowUp, Check, ChevronDown, Cloud, Cpu, Eye, FileImage, ImagePlus, PenLine, Search, ShieldCheck, Sparkles, Square, X, type LucideIcon } from "lucide-react";
+import { ArrowUp, Check, ChevronDown, Cloud, Cpu, Eye, FileImage, ImagePlus, PenLine, Search, ShieldCheck, Sparkles, Square, SquareTerminal, X, type LucideIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
 
 import { cn } from "cn";
@@ -391,10 +391,10 @@ function AccessPicker({ value, onChange, disabled }: { value: AgentAccess; onCha
 
 // ---- model picker ------------------------------------------------------------------------------
 
-const SOURCE_ORDER: Record<AgentModel["source"], number> = { chatgpt: 0, local: 1, provider: 2 };
+const SOURCE_ORDER: Record<AgentModel["source"], number> = { chatgpt: 0, subscription: 1, local: 2, provider: 3 };
 
 function SourceIcon({ source, className }: { source: AgentModel["source"]; className?: string }) {
-  const Icon = source === "chatgpt" ? Sparkles : source === "local" ? Cpu : Cloud;
+  const Icon = source === "chatgpt" ? Sparkles : source === "subscription" ? SquareTerminal : source === "local" ? Cpu : Cloud;
   return <Icon size={12} className={cn("flex-none", className)} />;
 }
 
@@ -407,7 +407,7 @@ function ModelPicker({ models, value, onChange, disabled }: { models: AgentModel
   const list = useRef<HTMLDivElement>(null);
   const selected = models?.find((m) => m.id === value);
 
-  // Matches grouped by provider: ChatGPT first, then the local model, then hosted providers.
+  // Matches grouped by provider: ChatGPT first, then coding-agent subscriptions, the local model, hosted providers.
   const { rows, matches } = useMemo(() => {
     const needle = query.trim().toLowerCase();
     const found = (models ?? [])

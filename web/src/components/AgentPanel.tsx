@@ -39,6 +39,7 @@ import {
   type ConversationSummary,
   type MessageImage,
   type NeedsYouItem,
+  type SubscriptionAgent,
   type TranslationBot,
   type TurnEvent,
 } from "../api/agent";
@@ -943,7 +944,8 @@ function SignInCard({ signIn, onSignIn, onCancel, openProviders }: { signIn: { u
     <div className="flex flex-col gap-3 rounded-card bg-surface p-4 shadow-raised">
       <div className="flex flex-col gap-1">
         <h3 className="text-sm font-semibold">Choose a model for the assistant</h3>
-        <p className="text-xs text-fg-2">Sign in with your ChatGPT plan, or add an API key for a chat model such as OpenAI, Claude, Gemini or DeepSeek.</p>
+        <p className="text-xs text-fg-2">Sign in with your ChatGPT plan, or add an API key for a chat model such as OpenAI, Claude, Gemini or DeepSeek. Claude Code, OpenCode, GitHub Copilot and Antigravity also work on their own subscription once their CLI is installed and signed in.</p>
+        <SubscriptionList />
       </div>
       {signIn ? (
         <SignInPending url={signIn.url} onCancel={onCancel} />
@@ -958,6 +960,30 @@ function SignInCard({ signIn, onSignIn, onCancel, openProviders }: { signIn: { u
         </div>
       )}
     </div>
+  );
+}
+
+function SubscriptionList() {
+  const [agents, setAgents] = useState<SubscriptionAgent[] | null>(null);
+  useEffect(() => {
+    let live = true;
+    agentApi.subscriptions().then((found) => live && setAgents(found), () => live && setAgents([]));
+    return () => {
+      live = false;
+    };
+  }, []);
+  if (!agents?.length) return null;
+  return (
+    <ul className="flex flex-col gap-1 text-xs">
+      {agents.map((agent) => (
+        <li key={agent.id} className="flex flex-col">
+          <span className={agent.installed && !agent.error ? "text-fg-1" : "text-fg-2"}>
+            {agent.name}: {agent.installed ? (agent.error ? "not signed in" : "ready") : "not installed"}
+          </span>
+          {(!agent.installed || agent.error) && <span className="text-fg-3">{agent.login}</span>}
+        </li>
+      ))}
+    </ul>
   );
 }
 

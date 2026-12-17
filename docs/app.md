@@ -102,6 +102,25 @@ AVIF is built into Pillow (11.3 or later). JPEG XL uses the `pillow-jxl-plugin` 
 the first time a `.jxl` page is read or written; without it only JPEG XL fails, with a message
 saying so.
 
+## Assistant on a coding-agent subscription
+
+Besides ChatGPT sign-in and API keys, the assistant's model picker lists the models of the
+coding-agent CLIs installed on this machine, billed to their own subscription:
+
+| Agent | Command Urakatsu starts | Sign in |
+| --- | --- | --- |
+| Claude | `claude-agent-acp`, else `npx -y @agentclientprotocol/claude-agent-acp` (needs `claude`) | `claude`, then `/login` |
+| OpenCode | `opencode acp` | `opencode auth login` |
+| GitHub Copilot | `copilot --acp` | `copilot`, then `/login` |
+| Antigravity | `agy acp` | `agy`, with Google |
+
+They are driven over the Agent Client Protocol, as Orca does. Each CLI runs its own model loop
+and reaches Urakatsu's tools through a loopback MCP server (a stdio bridge,
+`python -m urakatsu.agents.mcp_stdio`, for CLIs without HTTP MCP), so the turn's access level
+still applies. The CLI's own shell, file and edit tools are refused, and it runs in the empty
+folder `~/.urakatsu/agents/cli-workspace`. `GET /api/v1/agent/subscriptions` reports which CLIs
+are installed and why one lists no models.
+
 ## Building it
 
 ```bash

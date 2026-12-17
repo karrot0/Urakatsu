@@ -10,7 +10,8 @@ export interface AgentModel {
   provider_name: string;
   model: string;
   name: string;
-  source: "chatgpt" | "provider" | "local";
+  /** subscription: a coding-agent CLI signed in with its own account (Claude, OpenCode, Copilot, Antigravity). */
+  source: "chatgpt" | "subscription" | "provider" | "local";
   vision: boolean;
 }
 
@@ -24,6 +25,16 @@ export interface MessageImage {
 
 export function agentImageHref(id: string): string {
   return `/api/v1/agent/images/${encodeURIComponent(id)}`;
+}
+
+export interface SubscriptionAgent {
+  id: string;
+  name: string;
+  installed: boolean;
+  /** How to sign in to the CLI. */
+  login: string;
+  /** Why the last listing found no models (signed out, failed to start). */
+  error: string | null;
 }
 
 export interface ChatGptStatus {
@@ -195,6 +206,8 @@ export function botAvatarSrc(avatar: BotAvatar): string {
 export const agentApi = {
   /** The saved model list (instant); ``stale`` means a refresh (``refresh=true``) is worth doing. */
   models: (refresh = false) => call<{ models: AgentModel[]; stale: boolean }>(`/agent/models${refresh ? "?refresh=true" : ""}`),
+  /** The coding-agent CLIs that can run the assistant on their own subscription. */
+  subscriptions: () => call<SubscriptionAgent[]>("/agent/subscriptions"),
   chatgpt: () => call<ChatGptStatus>("/agent/auth/chatgpt"),
   signIn: () => call<{ url: string }>("/agent/auth/chatgpt/login", { method: "POST" }),
   cancelSignIn: () => call<void>("/agent/auth/chatgpt/cancel", { method: "POST" }),

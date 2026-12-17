@@ -1,7 +1,9 @@
 """The models an agent can run on, and the backend for each.
 
-Three sources, none of them a hand-written model list:
+Four sources, none of them a hand-written model list:
 - ChatGPT: the signed-in account's models (``chatgpt.py``).
+- Coding-agent subscriptions: Claude, OpenCode, GitHub Copilot and Antigravity, through their
+  own signed-in CLIs (``cli_agents.py``); each lists the models its account offers.
 - Translation providers that are LLMs: whatever their listing returns with the keys and
   endpoints set under Settings, Providers. Services that only translate (DeepL, Google
   Cloud, Caiyun) are left out, and so is a provider whose key is only in the environment
@@ -45,6 +47,7 @@ from urakatsu.providers.translation.remote.openrouter import CHAT_URL as OPENROU
 from .backends.anthropic import AnthropicBackend
 from .backends.base import AgentError, ChatBackend
 from .backends.openai_chat import OpenAiChatBackend
+from .cli_agents import CLI_AGENTS, CliAgentBackend, CliAgents
 
 if TYPE_CHECKING:  # pragma: no cover
     from urakatsu.service.workspace import Workspace
@@ -80,7 +83,7 @@ class AgentModel(BaseModel):
     provider_name: str
     model: str
     name: str
-    source: str  # chatgpt | provider | local
+    source: str  # chatgpt | subscription | provider | local
     vision: bool = False
 
 
@@ -98,6 +101,7 @@ class ModelDirectory:
         self.path = path or home() / "agents" / "models.json"
         self._listing: Optional[dict[str, Any]] = self._read()
         self._fetching: Optional[asyncio.Future] = None
+        self.cli = CliAgents()
 
     async def list(self, refresh: bool = False) -> tuple[list[AgentModel], bool]:
         """The models and whether they are stale. Only a refresh, or the first listing ever, waits for the network."""
@@ -117,6 +121,8 @@ class ModelDirectory:
         A key only in the environment (``OPENROUTER_API_KEY``, ...) is left out: Settings shows that
         provider as not configured, and the picker follows Settings. Translation still reads it.
         """
+        if provider in CLI_AGENTS:
+            return provider in {spec.id for spec in self.cli.installed()}
         if provider not in CHAT_PROVIDERS or not CHAT_PROVIDERS[provider][1]:
             return True
         return bool(credentials(self.workspace.config.providers.get(provider, {}), "api_key", ""))
@@ -124,7 +130,12 @@ class ModelDirectory:
     def _key(self) -> str:
         """What the listing depends on: provider settings, the translation model, the ChatGPT sign-in."""
         config = self.workspace.config
-        facts = [config.providers, config.translation.model.model_dump(mode="json"), self.chatgpt.signed_in()]
+        facts = [
+            config.providers,
+            config.translation.model.model_dump(mode="json"),
+            self.chatgpt.signed_in(),
+            sorted(spec.id for spec in self.cli.installed()),
+        ]
         return hashlib.sha256(json.dumps(facts, sort_keys=True, default=str).encode()).hexdigest()
 
     async def _refresh(self) -> list[AgentModel]:
@@ -145,7 +156,35 @@ class ModelDirectory:
                 self.chatgpt.last_error = str(error)
                 return []
 
-        found, translation = await asyncio.gather(chatgpt(), asyncio.to_thread(self.workspace.translation_models))
+        async def subscription(provider: str) -> list[AgentModel]:
+            spec = CLI_AGENTS[provider]
+            try:
+                listed = await self.cli.list_models(provider)
+            except Exception as error:  # a CLI that is signed out or broken hides only its own models
+                log.info("%s listed no models: %s", spec.name, error)
+                self.cli.status[provider] = f"{error}. {spec.login}".strip()
+                return []
+            self.cli.status.pop(provider, None)
+            return [
+                AgentModel(
+                    id=f"{provider}:{model}",
+                    provider=provider,
+                    provider_name=spec.name,
+                    model=model,
+                    name=name,
+                    source="subscription",
+                    vision=True,
+                )
+                for model, name in listed
+            ]
+
+        found, translation, *subscriptions = await asyncio.gather(
+            chatgpt(),
+            asyncio.to_thread(self.workspace.translation_models),
+            *(subscription(spec.id) for spec in self.cli.installed()),
+        )
+        for models in subscriptions:
+            found.extend(models)
         for model in translation:
             if model["provider"] in CHAT_PROVIDERS and model.get("model") and self.configured(model["provider"]):
                 found.append(
@@ -216,6 +255,11 @@ class ModelDirectory:
             return await self.chatgpt.backend(model)
         if provider == "local":
             return await self._local(model, ref)
+        if provider in CLI_AGENTS:
+            if not self.configured(provider):
+                spec = CLI_AGENTS[provider]
+                raise ValueError(f"{spec.name} is not installed. {spec.login}")
+            return CliAgentBackend(self.cli, provider, model, ref, vision=self._vision_for(provider, model))
         if provider not in CHAT_PROVIDERS:
             raise ValueError(f"{provider} cannot run an agent; choose a chat model")
         settings = self.workspace.config.providers.get(provider, {})

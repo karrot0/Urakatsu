@@ -71,6 +71,24 @@ def agent_router(agents: AgentService) -> APIRouter:
         models, stale = await agents.models.list(refresh)
         return {"models": [m.model_dump() for m in models], "stale": stale}
 
+    @router.get("/subscriptions")
+    def list_subscriptions():
+        """The coding-agent CLIs an agent can run on (Claude, OpenCode, GitHub Copilot, Antigravity):
+        whether each is installed, how to sign in, and why the last listing found no models."""
+        from urakatsu.agents.cli_agents import CLI_AGENTS, resolve_command
+
+        cli = agents.models.cli
+        return [
+            {
+                "id": spec.id,
+                "name": spec.name,
+                "installed": resolve_command(spec) is not None,
+                "login": spec.login,
+                "error": cli.status.get(spec.id),
+            }
+            for spec in CLI_AGENTS.values()
+        ]
+
     @router.get("/auth/chatgpt")
     def chatgpt_status():
         return agents.chatgpt.status()

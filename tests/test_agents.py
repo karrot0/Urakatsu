@@ -1551,3 +1551,68 @@ async def test_bot_routes_crud_and_avatar_upload_and_generate(workspace, project
         deleted = await client.delete(f"/api/v1/agent/bots/{bot_id}")
         assert deleted.status_code == 204
     await agents.close()
+
+
+async def test_antigravity_image_editor_generate_edit_and_fallback(workspace, tmp_path, monkeypatch):
+    import sys
+    from urakatsu.agents.cli_agents import CliAgentSpec
+    from urakatsu.agents.image_edit import AntigravityImageEditor, UrakatsuCloudImageEditor
+    from urakatsu.core.types import Availability
+    from urakatsu.remote import cloud
+
+    brain = tmp_path / "brain"
+    conv_dir = brain / "conv-1"
+    conv_dir.mkdir(parents=True)
+    generated_file = conv_dir / "mascot.jpg"
+    Image.new("RGB", (512, 512), (240, 140, 120)).save(generated_file, format="JPEG")
+
+    # Fake agy CLI script that emits stream-json events like real ``agy --output-format stream-json``.
+    fake_agy = tmp_path / "fake_agy.py"
+    fake_agy.write_text(
+        f"""import json, sys
+args = sys.argv[1:]
+prompt = next((a.split("=", 1)[1] for a in args if a.startswith("--print=")), "")
+if "FAIL_NOW" in prompt:
+    print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-1", "status": "FAILED", "error": "quota"}}}}))
+    sys.exit(1)
+if "BRAIN_FALLBACK" in prompt:
+    print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-1", "status": "SUCCESS", "response": "Done!"}}}}))
+else:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-1"}}))
+    print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-1", "status": "SUCCESS", "response": {str(generated_file)!r}}}}}))
+""",
+        encoding="utf-8",
+    )
+
+    editor = AntigravityImageEditor(command=(sys.executable, str(fake_agy)), brain_root=brain)
+    # Text-to-image generate()
+    out = await editor.generate("cute octopus", (1024, 1024))
+    assert out.size == (1024, 1024) and out.mode == "RGB"
+    # Brain-folder fallback when response omits the path
+    out2 = await editor.generate("BRAIN_FALLBACK", (1024, 1024))
+    assert out2.size == (1024, 1024)
+    # Image edit writes and cleans up its temporary reference PNG
+    out3 = await editor.edit(Image.new("RGB", (64, 64), "white"), "translate SFX", (1024, 1536))
+    assert out3.size == (1024, 1536)
+    # Failures surface cleanly as AgentError
+    with pytest.raises(AgentError, match="quota"):
+        await editor.generate("FAIL_NOW", (1024, 1024))
+
+    # AgentService.image_editor() falls back to Antigravity when installed & listed, below Cloud and ChatGPT.
+    agents = AgentService(workspace)
+    monkeypatch.setattr(agents.chatgpt, "signed_in", lambda: False)
+    monkeypatch.setattr(cloud, "image_access", lambda: Availability.no("no cloud"))
+    monkeypatch.setattr(agents.models.cli, "installed", lambda: [CliAgentSpec("antigravity", "Antigravity", ("agy", "acp"))])
+    agents.models._listing = None
+    assert await agents.image_editor() is None
+    agents.models._listing = {"at": time.time(), "key": "k", "models": [{"id": "antigravity:gemini", "provider": "antigravity", "model": "gemini", "name": "Gemini", "provider_name": "Antigravity", "source": "subscription", "vision": True}]}
+    assert isinstance(await agents.image_editor(), AntigravityImageEditor)
+    # Signed-out/errored status disables Antigravity fallback
+    agents.models.cli.status["antigravity"] = "not signed in"
+    assert await agents.image_editor() is None
+    agents.models.cli.status.clear()
+    monkeypatch.setattr(cloud, "image_access", lambda: Availability.yes())
+    assert isinstance(await agents.image_editor(), UrakatsuCloudImageEditor)
+    monkeypatch.setattr(agents.chatgpt, "signed_in", lambda: True)
+    assert isinstance(await agents.image_editor(), ChatGptImageEditor)
+    await agents.close()

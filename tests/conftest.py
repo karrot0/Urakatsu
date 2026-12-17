@@ -14,6 +14,15 @@ def isolated_home(tmp_path: Path, monkeypatch):
     yield home
 
 
+@pytest.fixture(autouse=True)
+def no_cli_agents(monkeypatch):
+    """Keep the user's installed coding-agent CLIs (claude, opencode, agy...) out of tests."""
+    from urakatsu.agents import cli_agents
+
+    for key in list(cli_agents.CLI_AGENTS):
+        monkeypatch.delitem(cli_agents.CLI_AGENTS, key)
+
+
 @pytest.fixture
 def synthetic_page_png() -> bytes:
     """A white page with two speech balloons containing dark text and some line art."""
