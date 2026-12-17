@@ -151,6 +151,9 @@ def block_to_proto(block: TextBlockView) -> pb.TextBlock:
         lettering_style=block.lettering_style or "",
     )
     _opt(message, "lettering_weight", block.lettering_weight)
+    if block.warp is not None:
+        message.warp.CopyFrom(pb.TextWarp(style=block.warp.style, bend=block.warp.bend))
+    message.distort.extend(points_to_proto(block.distort))
     if block.bounds:
         message.bounds.CopyFrom(box_to_proto(block.bounds))
     typography = typography_to_proto(block.typography)

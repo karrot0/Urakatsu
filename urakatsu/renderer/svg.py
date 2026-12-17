@@ -21,7 +21,8 @@ import math
 from typing import Iterable, Optional
 from xml.sax.saxutils import quoteattr
 
-from .frame import Affine, Frame, Layer, _rounded_out, affine_apply, affine_mul, affine_translate
+from .frame import Affine, Frame, Layer, _rounded_out, affine_apply, affine_mul, affine_translate, distorted_run_path
+from .warp import svg_path
 
 
 def split_index(frame: Frame) -> int:
@@ -44,6 +45,9 @@ def layers_svg(frame: Frame, layers: Iterable[Layer]) -> bytes:
         body.append(f'<g data-layer={quoteattr(layer.entity)}' + (f' opacity="{_n(opacity)}"' if opacity < 1.0 else "") + ">")
         if layer.raster is not None:
             body.append(_raster(layer))
+        elif layer.scene is not None and layer.distortion is not None:
+            for run in layer.scene.runs:
+                body.append(writer.distorted_run(run, layer))
         elif layer.scene is not None:
             for run in layer.scene.runs:
                 body.append(writer.decoration(run, layer.placement) if hasattr(run, "rect") else writer.glyph_run(run, layer.placement))
@@ -197,6 +201,26 @@ class _Writer:
                 continue
             uses.append(f'<use xlink:href="#{ident}" transform="{_matrix(affine_mul(base, affine_mul(affine_translate(x, y), glyph)))}"/>')
         return f"<g{paint}>{''.join(uses)}</g>" if uses else ""
+
+    def distorted_run(self, run, layer: Layer) -> str:
+        """A run of a warped or freely transformed layer: its outlines mapped in layout space (as
+        ``frame._draw_distorted``), drawn under the layer's placement."""
+        path = distorted_run_path(run, layer.distortion)
+        if path.isEmpty():
+            return ""
+        gradient = getattr(run, "gradient", None)
+        if gradient is not None:
+            ident = self._gradient(gradient)
+            # The gradient is laid out in the run's space; the outlines are in layout space.
+            self.defs[-1] = self.defs[-1].replace(' gradientUnits="userSpaceOnUse"', f' gradientUnits="userSpaceOnUse" gradientTransform="{_matrix(run.transform)}"', 1)
+            fill, stroke_paint = f' fill="url(#{ident})"', f' stroke="url(#{ident})"'
+        else:
+            fill, stroke_paint = _paint(run.color, "fill"), _paint(run.color, "stroke")
+        stroke = ""
+        if not hasattr(run, "rect") and run.embolden > 0.0:
+            width = 2.0 * run.embolden * layer.distortion.scale()
+            stroke = stroke_paint + f' stroke-width="{_n(width, 3)}" stroke-linejoin="round" stroke-linecap="round"'
+        return f'<path transform="{_matrix(layer.placement)}"{fill}{stroke} d="{svg_path(path)}"/>'
 
     def decoration(self, run, placement: Affine) -> str:
         x0, y0, x1, y1 = run.rect

@@ -771,10 +771,53 @@ class Workspace:
             edit.set(layer_id, _typography(patch["typography"], snapshot.component(layer_id, c.Typography)))
         if "frame" in patch:
             _set_frame(edit, snapshot, layer_id, patch["frame"])
+        if "warp" in patch or "distort" in patch:
+            _set_distortion(edit, snapshot, layer_id, patch)
         if "visible" in patch:
             visibility = snapshot.component(layer_id, c.Visibility) or c.Visibility()
             visibility.visible = bool(patch["visible"])
             edit.set(layer_id, visibility)
+        session.commit(edit.finish())
+        self.store.touch(project_id)
+        return self.page(project_id, page_id)
+
+    def fit_text_block_to_bubble(self, project_id: str, page_id: str, layer_id: str, margin: Optional[float] = None) -> PageView:
+        """Frames a text layer in its speech bubble's inner contour, ``margin`` pixels in from the edge.
+
+        Only the editor's manual "Fit to bubble" does this; the pipeline never does. The bubble is the
+        one the text flows in, else the smallest bubble around the text's centre. The frame becomes an
+        inset of the bubble (its share of it, when other text flows in the same bubble), the layer is
+        made to flow in that bubble so the layout follows its contour line by line, and the size goes
+        back to fitting the space."""
+        from urakatsu.renderer.bubble import bubble_margin, inset_polygon
+        from urakatsu.renderer.renderer import _resolve_balloon_flows
+
+        session = self.session(project_id)
+        snapshot = session.snapshot()
+        if layer_id not in snapshot.text_layers(page_id):
+            raise KeyError(f"page {page_id} has no text layer {layer_id}")
+        bubble = snapshot.balloon_target(layer_id) or _bubble_around(snapshot, page_id, layer_id)
+        if bubble is None:
+            raise ValueError("this text is not inside a speech bubble")
+        geometry = snapshot.component(bubble, c.Geometry)
+        if geometry is None or len(geometry.points) < 3:
+            raise ValueError("the speech bubble has no outline")
+        if snapshot.balloon_target(layer_id) == bubble:
+            # Its share of a bubble that several texts flow in (as the renderer divides it).
+            shared = _resolve_balloon_flows(snapshot, page_id).get(layer_id)
+            if shared is not None and len(shared.geometry.points) >= 3:
+                geometry = shared.geometry
+        polygon = [(p.x, p.y) for p in geometry.points]
+        inset = inset_polygon(polygon, bubble_margin(polygon) if margin is None else max(0.0, float(margin))) or polygon
+        edit = snapshot.edit()
+        _set_frame(edit, snapshot, layer_id, [{"x": x, "y": y} for x, y in inset])
+        if snapshot.balloon_target(layer_id) != bubble:
+            for kind in (c.Relations.FLOWS_IN, c.Relations.FITS_TO):
+                relation = snapshot.relation_from(layer_id, kind)
+                if relation is not None:
+                    edit.remove_relation(relation.id)
+            edit.relate(c.Relations.FLOWS_IN, layer_id, bubble)
+        edit.set(layer_id, _typography({"auto_fit": True, "size": None}, snapshot.component(layer_id, c.Typography)))
         session.commit(edit.finish())
         self.store.touch(project_id)
         return self.page(project_id, page_id)
@@ -1196,6 +1239,58 @@ def _set_frame(edit, snapshot: Snapshot, layer_id: str, frame: list[dict[str, fl
     layout = snapshot.component(layer_id, c.TextLayout)
     if layout is not None:
         edit.set(layer_id, layout.model_copy(update={"origin": c.user(), "angle_degrees": None}))
+
+
+def _set_distortion(edit, snapshot: Snapshot, layer_id: str, patch: dict[str, Any]) -> None:
+    """The user's warp (``{"style", "bend"}``, ``None`` or a zero bend for none) and free-transform
+    corners (four fractional points, empty for none) of a text layer."""
+    layout = snapshot.component(layer_id, c.TextLayout)
+    if layout is None:
+        raise KeyError(f"text layer {layer_id} has no layout")
+    update: dict[str, Any] = {}
+    if "warp" in patch:
+        warp = patch["warp"]
+        bend = max(-1.0, min(1.0, float(warp.get("bend") or 0.0))) if warp else 0.0
+        if warp and bend and not math.isfinite(bend):
+            raise ValueError("the warp's bend is a number between -1 and 1")
+        update["warp"] = c.TextWarp(style=c.TextWarpStyle(warp.get("style") or "arc"), bend=bend) if warp and bend else None
+    if "distort" in patch:
+        points = [c.Point(x=float(p["x"]), y=float(p["y"])) for p in patch["distort"] or []]
+        if points and len(points) != 4:
+            raise ValueError("a free transform moves the four corners of the box")
+        if any(not (math.isfinite(p.x) and math.isfinite(p.y)) or abs(p.x) > 50 or abs(p.y) > 50 for p in points):
+            raise ValueError("free-transform corners are fractions of the box's size")
+        identity = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        if points and all(abs(p.x - x) < 1e-6 and abs(p.y - y) < 1e-6 for p, (x, y) in zip(points, identity)):
+            points = []
+        update["distort"] = points or None
+    edit.set(layer_id, layout.model_copy(update={**update, "origin": c.user()}))
+
+
+def _bubble_around(snapshot: Snapshot, page_id: str, layer_id: str) -> Optional[str]:
+    """The smallest speech bubble on the page around the centre of a text layer's frame."""
+    from urakatsu.renderer.bubble import _point_in_polygon
+
+    frame = snapshot.frame(layer_id)
+    if frame is None or not frame.points:
+        return None
+    cx = sum(p.x for p in frame.points) / len(frame.points)
+    cy = sum(p.y for p in frame.points) / len(frame.points)
+    best: Optional[tuple[float, str]] = None
+    for entity in snapshot.descendants(page_id):
+        region = snapshot.component(entity, c.Region)
+        if region is None or region.kind != c.RegionKinds.BUBBLE:
+            continue
+        geometry = snapshot.component(entity, c.Geometry)
+        if geometry is None or len(geometry.points) < 3:
+            continue
+        polygon = [(p.x, p.y) for p in geometry.points]
+        if not _point_in_polygon(polygon, (cx, cy), 1e-6):
+            continue
+        area = abs(sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in zip(polygon, polygon[1:] + polygon[:1]))) / 2
+        if best is None or area < best[0]:
+            best = (area, entity)
+    return best[1] if best else None
 
 
 def _data_url(image: Image.Image) -> str:

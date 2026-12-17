@@ -1401,6 +1401,7 @@ const ACTION_LABELS: Partial<Record<ShortcutAction, string>> = {
   fit: "Fit page to view",
   undo: "Undo",
   redo: "Redo",
+  free_transform: "Free transform (perspective)",
   nudge_left: "Move left",
   nudge_right: "Move right",
   nudge_up: "Move up",
@@ -1432,7 +1433,7 @@ const FIXED_KEYS: Record<string, string> = {
 };
 
 const SHORTCUT_GROUPS: { title: string; description?: string; actions: readonly ShortcutAction[] }[] = [
-  { title: "Editing", actions: ["undo", "redo"] },
+  { title: "Editing", actions: ["undo", "redo", "free_transform"] },
   { title: "Tools", actions: [...TOOLS, "fit"] },
   { title: "Brush", description: "Size steps by about a tenth, with the brush, eraser or remove tool.", actions: BRUSH_SIZES },
   { title: "Text", description: "For the selected text block, also while you type into it on the canvas. Size steps by 1, leading by 2 pixels, tracking by 20.", actions: TYPE_KEYS },

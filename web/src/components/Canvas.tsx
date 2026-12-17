@@ -40,6 +40,7 @@ import { AUTO_LEADING, DEFAULT_TYPOGRAPHY, LEADING_STEP_PX, MAX_LEADING, MAX_SIZ
 import { useDefaultFont } from "./FontPicker";
 import { RichTextField } from "./RichTextField";
 import { ToolBelt, isBrushTool, maxBrush } from "./ToolBelt";
+import { UNIT_CORNERS, distortion, isIdentity, type Warp } from "../warp";
 
 type Pt = { x: number; y: number };
 type Rect = { x: number; y: number; width: number; height: number };
@@ -48,7 +49,11 @@ type Gesture =
   | { kind: "transform"; id: string; mode: "resize" | "rotate"; handle: number; box: OBox; origin: Pt[]; start: Pt; points: Pt[]; readout: string }
   | { kind: "text"; start: Pt; rect: Rect }
   | { kind: "pan"; client: Pt; scroll: Pt }
-  | { kind: "stroke"; tool: "draw" | "eraser" | "remove" | "decensor"; target: HTMLCanvasElement; layer?: RasterLayer }
+  | { kind: "stroke"; tool: "draw" | "eraser" | "clone" | "remove" | "decensor"; target: HTMLCanvasElement; layer?: RasterLayer }
+  // Free transform: a corner of the selected text's box dragged to `corners` (fractions of the box).
+  | { kind: "distort"; id: string; handle: number; box: OBox; origin: Pt[]; corners: Pt[] }
+  // Warp text: the bend handle above the box dragged to `bend` (-1..1).
+  | { kind: "bend"; id: string; box: OBox; style: string; origin: number; bend: number }
   | { kind: "select"; shape: FillShape; start: Pt; points: Pt[] }
   | { kind: "compare"; bounds: Rect }
   // Rotate View: the view turns as the pointer goes round the page; `from` is the pointer's angle at the press, `base` the view's.
@@ -120,6 +125,52 @@ function toWorld(p: Pt, box: OBox): Pt {
 }
 
 const boxCorners = (box: OBox): Pt[] => [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([u, v]) => toWorld({ x: (u * box.w) / 2, y: (v * box.h) / 2 }, box));
+
+/** A text block's free-transform corners (fractions of its box), or the box's own. */
+const blockCorners = (block: TextBlock): Pt[] => (block.distort.length === 4 ? block.distort.map((p) => ({ x: p.x, y: p.y })) : UNIT_CORNERS);
+const blockWarp = (block: TextBlock): Warp | undefined => (block.warp && block.warp.bend ? { style: block.warp.style || "arc", bend: block.warp.bend } : undefined);
+
+/** Box points (0..w, 0..h) through `map` onto the page. */
+function placeMapped(box: OBox, map: (x: number, y: number) => Pt, x: number, y: number): Pt {
+  const p = map(x, y);
+  return toWorld({ x: p.x - box.w / 2, y: p.y - box.h / 2 }, box);
+}
+
+/** The box's edge, `samples` points a side, after the warp and corner map: where the bent text's box is. */
+function bentOutline(box: OBox, warp: Warp | undefined, corners: Pt[], samples = 24): Pt[] {
+  const map = distortion(box.w, box.h, warp, corners);
+  const out: Pt[] = [];
+  const edges: [number, number, number, number][] = [
+    [0, 0, 1, 0],
+    [1, 0, 1, 1],
+    [1, 1, 0, 1],
+    [0, 1, 0, 0],
+  ];
+  for (const [u0, v0, u1, v1] of edges)
+    for (let i = 0; i < samples; i++) {
+      const t = i / samples;
+      out.push(placeMapped(box, map, (u0 + (u1 - u0) * t) * box.w, (v0 + (v1 - v0) * t) * box.h));
+    }
+  return out;
+}
+
+/** The free-transform grid: `cells` by `cells` lines of the box through the corner map (Photoshop's transform mesh). */
+function transformGrid(box: OBox, corners: Pt[], cells = 3): Pt[][] {
+  const map = distortion(box.w, box.h, undefined, corners);
+  const lines: Pt[][] = [];
+  for (let i = 0; i <= cells; i++) {
+    const t = i / cells;
+    lines.push([0, 1].map((u) => placeMapped(box, map, u * box.w, t * box.h)));
+    lines.push([0, 1].map((v) => placeMapped(box, map, t * box.w, v * box.h)));
+  }
+  return lines;
+}
+
+/** Where the bend handle sits: above the middle of the box's top edge by half the bend's share of the height. */
+function bendHandleAt(box: OBox, corners: Pt[], bend: number): Pt {
+  const map = distortion(box.w, box.h, undefined, corners);
+  return placeMapped(box, map, box.w / 2, -bend * box.h * 0.5);
+}
 
 /**
  * Drags `handle` to `pointer` (page pixels): edges move one side, corners two. Shift keeps the
@@ -417,6 +468,14 @@ export function Canvas() {
   const strokeCarry = useRef(0);
   // What the stroke in progress has painted over (page pixels): its save sends only that.
   const strokeBox = useRef<Rect | null>(null);
+  // Clone stamp: the source (Alt + click), the offset an Aligned stamp keeps from stroke to stroke, and the
+  // stroke in progress: what it samples (frozen at the press, so it never copies its own paint), the
+  // layer as it was, and the stroke's coverage at full strength, laid over that at the stamp's opacity.
+  const [cloneSource, setCloneSource] = useState<{ pageId: string; at: Pt } | null>(null);
+  const cloneOffset = useRef<Pt | null>(null);
+  const cloneStroke = useRef<{ sample: HTMLCanvasElement; before: HTMLCanvasElement; buffer: HTMLCanvasElement; offset: Pt; opacity: number; hardness: number } | null>(null);
+  const cloneDab = useRef<HTMLCanvasElement | null>(null);
+  const cloneMark = useRef<SVGGElement>(null);
   const [spaceHeld, setSpaceHeld] = useState(false);
   const [maskDirty, setMaskDirty] = useState(false);
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -870,6 +929,19 @@ export function Canvas() {
         }
         return;
       }
+      if (matches(shortcuts.free_transform, event)) {
+        event.preventDefault();
+        if (!ws.blockId) return;
+        if (ws.tool !== "select") ws.setTool("select");
+        ws.setFreeTransform(!ws.freeTransform);
+        return;
+      }
+      // Enter or Esc ends a free transform (each corner was saved as it was dropped), as in Photoshop.
+      if (ws.freeTransform && (event.key === "Enter" || event.key === "Escape")) {
+        event.preventDefault();
+        ws.setFreeTransform(false);
+        return;
+      }
       const resize = BRUSH_SIZES.find((a) => matches(shortcuts[a], event));
       if (resize && isBrushTool(ws.tool) && page) {
         event.preventDefault();
@@ -1023,9 +1095,10 @@ export function Canvas() {
 
   // Strokes are stamped as round dabs, so pen pressure can set each dab's size and opacity (Photoshop's
   // Shape Dynamics and Transfer). A mouse presses fully: solid strokes of the set size, as before.
-  const strokeTo = (canvas: HTMLCanvasElement, tool: "draw" | "eraser" | "remove" | "decensor", from: Sample, to: Sample) => {
+  const strokeTo = (canvas: HTMLCanvasElement, tool: "draw" | "eraser" | "clone" | "remove" | "decensor", from: Sample, to: Sample) => {
     const context = canvas.getContext("2d");
     if (!context) return;
+    const clone = tool === "clone" ? cloneStroke.current : null;
     const { diameter, color, pressureSize, pressureOpacity } = ws.brush;
     // The remove mask marks where to inpaint, so pressure leaves it solid.
     const pen = tool !== "remove" && tool !== "decensor";
@@ -1038,10 +1111,13 @@ export function Canvas() {
     let box = strokeBox.current;
     const dab = (x: number, y: number, pressure: number) => {
       const r = sizeAt(pressure) / 2;
-      context.globalAlpha = alphaAt(pressure);
-      context.beginPath();
-      context.arc(x, y, r, 0, Math.PI * 2);
-      context.fill();
+      if (clone) stampClone(context, clone, x, y, r, alphaAt(pressure));
+      else {
+        context.globalAlpha = alphaAt(pressure);
+        context.beginPath();
+        context.arc(x, y, r, 0, Math.PI * 2);
+        context.fill();
+      }
       const edge = r + 2; // and its antialiased edge
       box = box
         ? { x: Math.min(box.x, x - edge), y: Math.min(box.y, y - edge), width: Math.max(box.x + box.width, x + edge) - Math.min(box.x, x - edge), height: Math.max(box.y + box.height, y + edge) - Math.min(box.y, y - edge) }
@@ -1064,6 +1140,67 @@ export function Canvas() {
     }
     context.restore();
     strokeBox.current = box;
+    if (clone && cloneMark.current) cloneMark.current.setAttribute("transform", `translate(${to.x + clone.offset.x} ${to.y + clone.offset.y})`);
+  };
+
+  // One clone-stamp dab at (x, y), radius r: the sample under the source, faded past the hardness, adds to
+  // the stroke's coverage, and the layer under the dab is redrawn as it was with the stroke over it at the
+  // stamp's opacity (so a stroke never builds up past its opacity, as in Photoshop).
+  const stampClone = (context: CanvasRenderingContext2D, clone: NonNullable<typeof cloneStroke.current>, x: number, y: number, r: number, alpha: number) => {
+    const size = Math.ceil(2 * r) + 2;
+    const dabCanvas = (cloneDab.current ??= document.createElement("canvas"));
+    if (dabCanvas.width < size || dabCanvas.height < size) {
+      dabCanvas.width = Math.max(size, dabCanvas.width);
+      dabCanvas.height = Math.max(size, dabCanvas.height);
+    }
+    const d = dabCanvas.getContext("2d")!;
+    const half = size / 2;
+    d.save();
+    d.clearRect(0, 0, size, size);
+    d.drawImage(clone.sample, x + clone.offset.x - half, y + clone.offset.y - half, size, size, 0, 0, size, size);
+    d.globalCompositeOperation = "destination-in";
+    const fade = d.createRadialGradient(half, half, 0, half, half, Math.max(r, 0.5));
+    fade.addColorStop(0, `rgba(0,0,0,${alpha})`);
+    fade.addColorStop(Math.min(0.999, Math.max(0, clone.hardness)), `rgba(0,0,0,${alpha})`);
+    fade.addColorStop(1, "rgba(0,0,0,0)");
+    d.fillStyle = fade;
+    d.fillRect(0, 0, size, size);
+    d.restore();
+    const left = Math.floor(x - half);
+    const top = Math.floor(y - half);
+    clone.buffer.getContext("2d")!.drawImage(dabCanvas, 0, 0, size, size, x - half, y - half, size, size);
+    const w = size + 2;
+    context.save();
+    context.globalCompositeOperation = "source-over";
+    context.globalAlpha = 1;
+    context.clearRect(left, top, w, w);
+    context.drawImage(clone.before, left, top, w, w, left, top, w, w);
+    context.globalAlpha = clone.opacity;
+    context.drawImage(clone.buffer, left, top, w, w, left, top, w, w);
+    context.restore();
+  };
+
+  // A page-sized canvas holding the page as shown (art, text and visible layers), or just `layer`.
+  const sampleCanvas = (layer: HTMLCanvasElement | null): HTMLCanvasElement | null => {
+    if (!page) return null;
+    const out = document.createElement("canvas");
+    out.width = page.width;
+    out.height = page.height;
+    const context = out.getContext("2d")!;
+    if (layer) {
+      context.drawImage(layer, 0, 0);
+      return out;
+    }
+    if (!baseImage.current) return null;
+    context.drawImage(baseImage.current, 0, 0, page.width, page.height);
+    if (textImage.current) context.drawImage(textImage.current, 0, 0, page.width, page.height);
+    if (showLayers) for (const raster of rasters) if (raster.visible) {
+      const canvas = layerCanvases.current.get(raster.id);
+      if (!canvas) continue;
+      context.globalAlpha = raster.opacity || 1;
+      context.drawImage(canvas, 0, 0);
+    }
+    return out;
   };
 
   const finishStroke = async (stroke: Extract<Gesture, { kind: "stroke" }>) => {
@@ -1092,6 +1229,7 @@ export function Canvas() {
       });
       return;
     }
+    if (stroke.tool === "clone") cloneStroke.current = null;
     const kind = stroke.layer?.kind === "cleanup" ? "cleanup" : "paint";
     const pixels = pixelsOf(stroke.target);
     pixels.drawing--;
@@ -1271,14 +1409,24 @@ export function Canvas() {
       setGesture({ kind: "select", shape: ws.fillShape, start, points: [start] });
       return;
     }
-    if (ws.tool === "draw" || ws.tool === "eraser" || ws.tool === "remove" || ws.tool === "decensor") {
+    if (ws.tool === "clone" && event.altKey) {
+      // Alt + click sets where the stamp copies from, as in Photoshop; the next stroke starts aligned afresh.
+      setCloneSource({ pageId: page.id, at: point });
+      cloneOffset.current = null;
+      return;
+    }
+    if (ws.tool === "clone" && cloneSource?.pageId !== page.id) {
+      ws.reportError("Alt + click where the clone stamp should copy from, then paint.");
+      return;
+    }
+    if (ws.tool === "draw" || ws.tool === "eraser" || ws.tool === "clone" || ws.tool === "remove" || ws.tool === "decensor") {
       const masking = ws.tool === "remove" || ws.tool === "decensor";
       let target: HTMLCanvasElement | null | undefined;
       let layer: RasterLayer | undefined;
       if (!masking) adoptPending();
       const selectedRaster = rasters.find((r) => r.id === ws.rasterId);
       if (masking) target = mask.current;
-      else if (ws.tool === "draw" && !selectedRaster) {
+      else if ((ws.tool === "draw" || ws.tool === "clone") && !selectedRaster) {
         // No layer selected: the newest paint layer, created by the first stroke if there is none.
         layer = paintLayer;
         // Until the paint layer's canvas has taken them over, strokes keep going where the first ones are.
@@ -1297,6 +1445,19 @@ export function Canvas() {
         return;
       }
       if (!target) return;
+      if (ws.tool === "clone" && cloneSource) {
+        const sample = sampleCanvas((ws.brush.cloneAll ?? true) ? null : target);
+        const before = sampleCanvas(target);
+        if (!sample || !before) return;
+        const buffer = document.createElement("canvas");
+        buffer.width = page.width;
+        buffer.height = page.height;
+        // Aligned keeps the first stroke's offset; otherwise every stroke starts copying at the source.
+        const aligned = ws.brush.cloneAligned ?? true;
+        const offset = aligned && cloneOffset.current ? cloneOffset.current : { x: cloneSource.at.x - point.x, y: cloneSource.at.y - point.y };
+        if (aligned) cloneOffset.current = offset;
+        cloneStroke.current = { sample, before, buffer, offset, opacity: ws.brush.opacity ?? 1, hardness: ws.brush.hardness ?? 1 };
+      }
       event.currentTarget.setPointerCapture(event.pointerId);
       if (!masking) {
         const pixels = pixelsOf(target);
@@ -1385,8 +1546,28 @@ export function Canvas() {
     setGesture({ kind: "transform", id: block.layerId, mode, handle, box, origin, start: toImage(event), points: origin, readout: "" });
   };
 
+  // Free transform: a corner of the box drags freely (Photoshop's Ctrl-drag), or with Alt in perspective.
+  const startDistort = (event: ReactPointerEvent, block: TextBlock, handle: number) => {
+    if (event.button !== 0 || block.frame.length < 3) return;
+    event.stopPropagation();
+    svg.current?.setPointerCapture(event.pointerId);
+    const { box } = orientedBox(block.frame);
+    const origin = blockCorners(block);
+    setGesture({ kind: "distort", id: block.layerId, handle, box, origin, corners: origin });
+  };
+
+  // Warp text: the handle above the box sets the bend (the panel sets the shape).
+  const startBend = (event: ReactPointerEvent, block: TextBlock) => {
+    if (event.button !== 0 || block.frame.length < 3) return;
+    event.stopPropagation();
+    svg.current?.setPointerCapture(event.pointerId);
+    const { box } = orientedBox(block.frame);
+    const bend = block.warp?.bend ?? 0;
+    setGesture({ kind: "bend", id: block.layerId, box, style: block.warp?.style || "arc", origin: bend, bend });
+  };
+
   // Esc drops a transform in progress, as in Photoshop.
-  const transforming = gesture?.kind === "transform";
+  const transforming = gesture?.kind === "transform" || gesture?.kind === "distort" || gesture?.kind === "bend";
   useEffect(() => {
     if (!transforming) return;
     const cancel = (event: KeyboardEvent) => {
@@ -1455,6 +1636,33 @@ export function Canvas() {
         const next = resizeBox(box, gesture.handle, clampPoint(point), event.shiftKey, event.altKey);
         setGesture({ ...gesture, points: mapPoints(gesture.origin, box, next), readout: `${Math.round(next.w)} × ${Math.round(next.h)}` });
       }
+    } else if (gesture.kind === "distort") {
+      const { box, handle, origin } = gesture;
+      const local = toLocal(point, box);
+      let at = { x: local.x / box.w + 0.5, y: local.y / box.h + 0.5 };
+      const corners = origin.map((p) => ({ ...p }));
+      if (event.altKey) {
+        // Perspective: the corner moves along one side and the corner across that side moves the other way.
+        const du = at.x - origin[handle].x;
+        const dv = at.y - origin[handle].y;
+        if (Math.abs(du) >= Math.abs(dv)) {
+          const partner = [1, 0, 3, 2][handle];
+          at = { x: at.x, y: origin[handle].y };
+          corners[partner] = { x: origin[partner].x - du, y: origin[partner].y };
+        } else {
+          const partner = [3, 2, 1, 0][handle];
+          at = { x: origin[handle].x, y: at.y };
+          corners[partner] = { x: origin[partner].x, y: origin[partner].y - dv };
+        }
+      }
+      corners[handle] = at;
+      setGesture({ ...gesture, corners });
+    } else if (gesture.kind === "bend") {
+      // Up from the box's top edge bends the text up, a full bend at half its height; Shift steps by 10%.
+      const local = toLocal(point, gesture.box);
+      let bend = clamp(-(local.y + gesture.box.h / 2) / (gesture.box.h * 0.5), -1, 1);
+      if (event.shiftKey) bend = Math.round(bend * 10) / 10;
+      setGesture({ ...gesture, bend });
     } else if (gesture.kind === "text") {
       const x = Math.min(point.x, gesture.start.x);
       const y = Math.min(point.y, gesture.start.y);
@@ -1477,6 +1685,14 @@ export function Canvas() {
       const pixels = pixelsOf(gesture.target);
       pixels.drawing--;
       pixels.busy--;
+      // A cancelled clone stroke puts the layer back as it was.
+      const clone = gesture.tool === "clone" ? cloneStroke.current : null;
+      if (clone) {
+        const context = gesture.target.getContext("2d")!;
+        context.clearRect(0, 0, gesture.target.width, gesture.target.height);
+        context.drawImage(clone.before, 0, 0);
+        cloneStroke.current = null;
+      }
     }
     if (editorLayer.current) editorLayer.current.style.transform = "";
     setGesture(null);
@@ -1511,6 +1727,15 @@ export function Canvas() {
       const block = gesture.copy ? page?.blocks.find((b) => b.layerId === gesture.id) : undefined;
       if (block) void copyBlock(block, moved);
       else saveFrame(gesture.id, gesture.origin, moved);
+      return;
+    }
+    if (gesture.kind === "distort") {
+      const changed = gesture.corners.some((p, i) => Math.abs(p.x - gesture.origin[i].x) > 1e-4 || Math.abs(p.y - gesture.origin[i].y) > 1e-4);
+      if (changed) void ws.updateBlock(gesture.id, { distort: isIdentity(gesture.corners) ? [] : gesture.corners });
+      return;
+    }
+    if (gesture.kind === "bend") {
+      if (Math.abs(gesture.bend - gesture.origin) > 1e-3) void ws.updateBlock(gesture.id, { warp: Math.abs(gesture.bend) < 0.005 ? null : { style: gesture.style, bend: gesture.bend } });
       return;
     }
     const moved = gesture.points.some((p, i) => Math.abs(p.x - gesture.origin[i].x) > 0.01 || Math.abs(p.y - gesture.origin[i].y) > 0.01);
@@ -1761,8 +1986,16 @@ export function Canvas() {
                   editing={editing ?? undefined}
                   startMove={startMove}
                   startTransform={startTransform}
+                  startDistort={startDistort}
+                  startBend={startBend}
                   hoverBlock={hoverBlock}
                 />
+                {ws.tool === "clone" && cloneSource?.pageId === page.id && (
+                  // Where the stamp copies from: the source, and while painting the point under the brush's sample.
+                  <g ref={cloneMark} className="pointer-events-none" transform={`translate(${cloneSource.at.x} ${cloneSource.at.y})`}>
+                    <CloneCrosshair zoom={zoom} />
+                  </g>
+                )}
                 {gesture?.kind === "select" ? <Marquee points={gesture.points} /> : selection && <Marquee points={selection.points} busy={filling} />}
                 {comparing && <CompareDivider bounds={comparing.bounds} position={comparing.position} zoom={zoom} onPointerDown={startCompare} />}
               </svg>
@@ -2470,6 +2703,8 @@ function Overlays({
   editing,
   startMove,
   startTransform,
+  startDistort,
+  startBend,
   hoverBlock,
 }: {
   page: Page;
@@ -2480,6 +2715,8 @@ function Overlays({
   editing?: string;
   startMove: (event: ReactPointerEvent, block: TextBlock) => void;
   startTransform: TransformStart;
+  startDistort: DistortStart;
+  startBend: (event: ReactPointerEvent, block: TextBlock) => void;
   hoverBlock: (block: TextBlock, rotate?: boolean) => void;
 }) {
   const ws = useWorkspace();
@@ -2506,7 +2743,17 @@ function Overlays({
             key={block.layerId}
             block={block}
             index={index}
-            points={gesture && "id" in gesture && gesture.id === block.layerId ? gesture.points : block.frame}
+            points={(gesture?.kind === "move" || gesture?.kind === "transform") && gesture.id === block.layerId ? gesture.points : block.frame}
+            preview={
+              gesture?.kind === "distort" && gesture.id === block.layerId
+                ? { corners: gesture.corners }
+                : gesture?.kind === "bend" && gesture.id === block.layerId
+                  ? { warp: { style: gesture.style, bend: gesture.bend } }
+                  : undefined
+            }
+            freeTransform={ws.freeTransform && block.layerId === ws.blockId}
+            startDistort={startDistort}
+            startBend={startBend}
             selected={block.layerId === ws.blockId}
             interactive={ws.tool === "select" && block.layerId !== editing}
             ghost={!ws.showBlocks}
@@ -2524,6 +2771,22 @@ function Overlays({
 }
 
 type TransformStart = (event: ReactPointerEvent, block: TextBlock, mode: "resize" | "rotate", handle: number) => void;
+type DistortStart = (event: ReactPointerEvent, block: TextBlock, handle: number) => void;
+
+/** The clone stamp's source mark: a crosshair in a ring, outlined for light and dark art. */
+function CloneCrosshair({ zoom }: { zoom: number }) {
+  const r = 7 / zoom;
+  const arm = 11 / zoom;
+  const path = `M${-arm} 0H${-r / 2}M${r / 2} 0H${arm}M0 ${-arm}V${-r / 2}M0 ${r / 2}V${arm}`;
+  return (
+    <>
+      <circle r={r} className="fill-none stroke-white [stroke-width:3] [vector-effect:non-scaling-stroke]" />
+      <path d={path} className="stroke-white [stroke-width:3] [vector-effect:non-scaling-stroke]" />
+      <circle r={r} className="fill-none stroke-black [stroke-width:1.2] [vector-effect:non-scaling-stroke]" />
+      <path d={path} className="stroke-black [stroke-width:1.2] [vector-effect:non-scaling-stroke]" />
+    </>
+  );
+}
 
 function BlockOverlay({
   block,
@@ -2537,12 +2800,22 @@ function BlockOverlay({
   startTransform,
   hoverBlock,
   readout,
+  preview,
+  freeTransform,
+  startDistort,
+  startBend,
 }: {
   block: TextBlock;
   index: number;
   points: Pt[];
   selected: boolean;
   interactive: boolean;
+  /** A free transform or bend being dragged: the corners or warp to show instead of the saved ones. */
+  preview?: { corners?: Pt[]; warp?: Warp };
+  /** Free transform: corner handles that move freely replace the resize and rotate handles. */
+  freeTransform?: boolean;
+  startDistort?: DistortStart;
+  startBend?: (event: ReactPointerEvent, block: TextBlock) => void;
   /** Text frames are hidden: drawn only while hovered or selected. */
   ghost?: boolean;
   zoom: number;
@@ -2557,6 +2830,11 @@ function BlockOverlay({
   const tag = `${index + 1}`;
   const manual = block.translationOrigin === "user" || block.sourceOrigin === "user" || !block.regionId;
   const { box, quad } = orientedBox(points);
+  const corners = preview?.corners ?? blockCorners(block);
+  const warp = preview?.warp !== undefined ? (preview.warp.bend ? preview.warp : undefined) : blockWarp(block);
+  const bent = !!warp || !isIdentity(corners);
+  const bend = preview?.warp?.bend ?? block.warp?.bend ?? 0;
+  const handles = selected && interactive;
   return (
     // opacity-0 still takes the pointer, so a hidden frame shows on hover and can be pressed.
     <g className={cn(!interactive && "pointer-events-none", ghost && !selected && "opacity-0 hover:opacity-100")}>
@@ -2570,7 +2848,39 @@ function BlockOverlay({
       <text className="fill-on-brand [font-family:var(--font)] font-semibold pointer-events-none tabular-nums" x={rect.x + 5 / zoom} y={rect.y - 4 / zoom} style={{ fontSize: 11 / zoom }}>
         {tag}
       </text>
-      {selected && interactive && (
+      {/* Warped or freely transformed text: the box as the text is bent into it. */}
+      {bent && (selected || preview) && (
+        <polygon className="pointer-events-none fill-none [stroke:var(--overlay-block)] [stroke-width:1.5] [vector-effect:non-scaling-stroke]" points={bentOutline(box, warp, corners).map((p) => `${p.x},${p.y}`).join(" ")} />
+      )}
+      {handles && freeTransform && (
+        <>
+          {/* Photoshop's transform mesh, with a handle on each corner that moves on its own (Alt: perspective). */}
+          {transformGrid(box, corners).map((line, i) => (
+            <polyline key={i} className="pointer-events-none fill-none [stroke:var(--overlay-block)] [stroke-dasharray:3_3] [vector-effect:non-scaling-stroke]" points={line.map((p) => `${p.x},${p.y}`).join(" ")} />
+          ))}
+          {UNIT_CORNERS.map((corner, handle) => {
+            const at = placeMapped(box, distortion(box.w, box.h, undefined, corners), corner.x * box.w, corner.y * box.h);
+            return (
+              <g key={`distort-${handle}`} className="group/handle">
+                <rect className={HANDLE_SHAPE} x={at.x - HANDLE_CORNER / zoom / 2} y={at.y - HANDLE_CORNER / zoom / 2} width={HANDLE_CORNER / zoom} height={HANDLE_CORNER / zoom} rx={2 / zoom} />
+                <rect
+                  className="pointer-events-auto fill-transparent"
+                  x={at.x - HANDLE_HIT / zoom / 2}
+                  y={at.y - HANDLE_HIT / zoom / 2}
+                  width={HANDLE_HIT / zoom}
+                  height={HANDLE_HIT / zoom}
+                  style={{ cursor: "crosshair" }}
+                  onPointerDown={startDistort && ((event) => startDistort(event, block, handle))}
+                />
+              </g>
+            );
+          })}
+        </>
+      )}
+      {handles && (freeTransform || warp) && (
+        <BendHandle at={bendHandleAt(box, corners, bend)} from={bendHandleAt(box, corners, 0)} zoom={zoom} onPointerDown={startBend && ((event) => startBend(event, block))} />
+      )}
+      {handles && !freeTransform && (
         <>
           {/* A free-form outline transforms by its box, so show the box the handles sit on. */}
           {!quad && (
@@ -2600,6 +2910,20 @@ function BlockOverlay({
         </>
       )}
       {readout && <TransformReadout text={readout} x={box.cx} y={rect.y + rect.height + 10 / zoom} zoom={zoom} />}
+    </g>
+  );
+}
+
+/** Warp text's bend control: a diamond on a stalk from the middle of the box's top edge; drag it up or down. */
+function BendHandle({ at, from, zoom, onPointerDown }: { at: Pt; from: Pt; zoom: number; onPointerDown?: (event: ReactPointerEvent) => void }) {
+  const s = 5 / zoom;
+  return (
+    <g className="group/handle">
+      <line className="pointer-events-none [stroke:var(--overlay-block)] [stroke-dasharray:2_2] [vector-effect:non-scaling-stroke]" x1={from.x} y1={from.y} x2={at.x} y2={at.y} />
+      <path className={HANDLE_SHAPE} d={`M${at.x} ${at.y - s}L${at.x + s} ${at.y}L${at.x} ${at.y + s}L${at.x - s} ${at.y}Z`} />
+      <circle className="pointer-events-auto fill-transparent" cx={at.x} cy={at.y} r={HANDLE_HIT / zoom / 2} style={{ cursor: "ns-resize" }} onPointerDown={onPointerDown}>
+        <title>Bend (Shift: steps of 10%)</title>
+      </circle>
     </g>
   );
 }

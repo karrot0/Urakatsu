@@ -46,6 +46,7 @@ from .frame import (
     affine_rotate,
 )
 from .script import is_chinese_or_japanese_text, shaping_direction_for_text
+from .warp import Distortion
 from .text_renderer import (
     MINIMUM_FONT_SIZE,
     DropShadowSpec,
@@ -92,6 +93,7 @@ class LayerDraft:
     ancestry: list[str]
     descriptor: object  # ImageNodeDescriptor | TextNodeDescriptor
     metadata: object  # ImageMetadata | TextDraftMetadata
+    distortion: Optional[Distortion] = None  # warp text / free transform, text layers only
 
 
 @dataclass
@@ -127,6 +129,12 @@ def _surface_size(page: c.Page) -> tuple[int, int]:
 def _transform_bounds(bounds: RenderBounds, transform: Affine) -> RenderBounds:
     x0, y0, x1, y1 = affine_bbox(transform, bounds.x, bounds.y, bounds.x + bounds.width, bounds.y + bounds.height)
     return RenderBounds(x=x0, y=y0, width=x1 - x0, height=y1 - y0)
+
+
+def _distorted_bounds(bounds: RenderBounds, distortion: Distortion) -> RenderBounds:
+    # A pixel of slack all round for the antialiased edge of the flattened outlines.
+    x0, y0, x1, y1 = distortion.bounds(bounds.x, bounds.y, bounds.x + bounds.width, bounds.y + bounds.height)
+    return RenderBounds(x=x0 - 1.0, y=y0 - 1.0, width=x1 - x0 + 2.0, height=y1 - y0 + 2.0)
 
 
 def _placement_for_text(frame: GeometryFrame, width: float, height: float) -> Affine:
@@ -288,12 +296,21 @@ class Renderer:
         # The layout box is the frame's own size; its local origin maps onto the rotated frame.
         box = draft.frame.bounds
         placement = _placement_for_text(draft.frame, box.width, box.height)
-        bounds = _transform_bounds(rendered.local_bounds, placement)
+        distortion = draft.distortion
+        local_bounds = rendered.local_bounds
+        if distortion is not None:
+            # The bent text reaches outside the box it was laid out in: the layer covers its mapped edge.
+            local_bounds = _distorted_bounds(local_bounds, distortion)
+        bounds = _transform_bounds(local_bounds, placement)
+
+        def mapped(area: RenderBounds) -> RenderBounds:
+            return _transform_bounds(_distorted_bounds(area, distortion) if distortion is not None else area, placement)
+
         metadata = TextMetadata(
             text=meta.text,
             language=meta.language,
-            rendered_bounds=_transform_bounds(rendered.metadata.rendered_bounds, placement),
-            layout_bounds=_transform_bounds(rendered.metadata.layout_bounds, placement),
+            rendered_bounds=mapped(rendered.metadata.rendered_bounds),
+            layout_bounds=mapped(rendered.metadata.layout_bounds),
             post_script_fonts=list(rendered.metadata.post_script_fonts),
             font_size=rendered.metadata.font_size,
             color=rendered.metadata.color,
@@ -323,11 +340,12 @@ class Renderer:
                 ancestry=list(draft.ancestry),
                 kind=metadata,
                 placement=placement,
-                local_bounds=rendered.local_bounds,
+                local_bounds=local_bounds,
                 raster=None,
                 scene=rendered.scene,
                 dependencies=[],
                 element_angle=draft.frame.angle_degrees,
+                distortion=distortion,
             ),
             diagnostics,
         )
@@ -604,6 +622,13 @@ class _Traversal:
             frame=frame,
             presentation=presentation,
             ancestry=list(ancestry),
+            distortion=Distortion.make(
+                frame.bounds.width,
+                frame.bounds.height,
+                layout.warp.style.value if layout.warp else None,
+                layout.warp.bend if layout.warp else 0.0,
+                [(p.x, p.y) for p in layout.distort] if layout.distort else None,
+            ),
             descriptor=descriptor,
             metadata=TextDraftMetadata(
                 text=text,

@@ -68,6 +68,12 @@ class TextBlockPatch(BaseModel):
     typography: Optional[dict[str, Any]] = None
     frame: Optional[list[dict[str, float]]] = None
     visible: Optional[bool] = None
+    warp: Optional[dict[str, Any]] = None  # {"style", "bend"}; null straightens the text
+    distort: Optional[list[dict[str, float]]] = None  # four box corners as fractions; [] for none
+
+
+class FitBubbleBody(BaseModel):
+    margin: Optional[float] = None
 
 
 class VisibilityBody(BaseModel):
@@ -359,6 +365,10 @@ def api_router(ws: Workspace) -> APIRouter:
     @router.patch("/projects/{project_id}/pages/{page_id}/blocks/{layer_id}")
     def update_block(project_id: str, page_id: str, layer_id: str, patch: TextBlockPatch):
         return guard(ws.update_text_block, project_id, page_id, layer_id, patch.model_dump(exclude_unset=True))
+
+    @router.post("/projects/{project_id}/pages/{page_id}/blocks/{layer_id}/fit-bubble")
+    def fit_block_to_bubble(project_id: str, page_id: str, layer_id: str, body: FitBubbleBody):
+        return guard(ws.fit_text_block_to_bubble, project_id, page_id, layer_id, body.margin)
 
     @router.post("/projects/{project_id}/pages/{page_id}/blocks", status_code=201)
     def create_block(project_id: str, page_id: str, bounds: BoxBody):

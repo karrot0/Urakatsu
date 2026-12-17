@@ -31,19 +31,20 @@ export type ProjectFormatInit = MessageInitShape<typeof ProjectFormatSchema>;
 export type Theme = "light" | "dark" | "system";
 export type ViewMode = "source" | "cleanup" | "render";
 // Canvas tools, in tool-belt order, plus generative fill (Urakatsu's own).
-export const TOOLS = ["select", "text", "draw", "eraser", "color_picker", "remove", "decensor", "fill", "pan", "rotate"] as const;
+export const TOOLS = ["select", "text", "draw", "eraser", "clone", "color_picker", "remove", "decensor", "fill", "pan", "rotate"] as const;
 export type Tool = (typeof TOOLS)[number];
 // Keyboard shortcuts (src/shortcuts.ts has the format: "v", "arrowleft", "mod+shift+z").
 export const NUDGES = ["nudge_left", "nudge_right", "nudge_up", "nudge_down"] as const;
 export const BRUSH_SIZES = ["brush_smaller", "brush_larger"] as const;
 // Photoshop's type keys: the size a step up or down, the alignment, and Alt with an arrow for leading and tracking.
 export const TYPE_KEYS = ["bigger_type", "smaller_type", "align_start", "align_center", "align_end", "tighter_leading", "looser_leading", "tighter_tracking", "looser_tracking"] as const;
-export type ShortcutAction = Tool | "fit" | "undo" | "redo" | (typeof NUDGES)[number] | (typeof BRUSH_SIZES)[number] | (typeof TYPE_KEYS)[number];
+export type ShortcutAction = Tool | "fit" | "undo" | "redo" | "free_transform" | (typeof NUDGES)[number] | (typeof BRUSH_SIZES)[number] | (typeof TYPE_KEYS)[number];
 export const DEFAULT_SHORTCUTS: Record<ShortcutAction, string> = {
   select: "v",
   text: "t",
   draw: "b",
   eraser: "e",
+  clone: "s",
   color_picker: "i",
   remove: "j",
   decensor: "u",
@@ -53,6 +54,8 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutAction, string> = {
   fit: "0",
   undo: "mod+z",
   redo: "mod+shift+z",
+  // Photoshop's Free Transform: corner handles that move freely on the selected text (perspective).
+  free_transform: "mod+t",
   nudge_left: "arrowleft",
   nudge_right: "arrowright",
   nudge_up: "arrowup",
@@ -77,6 +80,14 @@ export interface Brush {
   /** A drawing tablet's pen pressure scales the size, and the opacity (Photoshop's pen pressure dynamics). */
   pressureSize: boolean;
   pressureOpacity: boolean;
+  /** 0..1: how much of the brush's radius is solid before it fades out (clone stamp); unset is 1. */
+  hardness?: number;
+  /** 0..1, the clone stamp's opacity; unset is 1. */
+  opacity?: number;
+  /** Clone stamp: the source moves with each stroke (Photoshop's Aligned), else every stroke starts at the source. */
+  cloneAligned?: boolean;
+  /** Clone stamp: sample the page as shown (art, cleanup, paint and text) rather than the target layer alone. */
+  cloneAll?: boolean;
 }
 /** How the generative fill tool selects: a dragged rectangle or a freehand lasso. */
 export type FillShape = "rect" | "lasso";
@@ -156,6 +167,10 @@ export interface BlockPatch {
   typographyFields?: string[];
   frame?: { x: number; y: number }[];
   visible?: boolean;
+  /** Warp text: a shape and a bend of -1..1; null (or a zero bend) straightens the text. */
+  warp?: { style: string; bend: number } | null;
+  /** Free transform: where the box's corners go (TL, TR, BR, BL) as fractions of its size; [] for none. */
+  distort?: { x: number; y: number }[];
 }
 
 export interface State {
@@ -193,6 +208,8 @@ export interface State {
   palette: Palette;
   showBlocks: boolean;
   showRegions: boolean;
+  /** Free transform of the selected text block: its corners drag freely (perspective) until Enter or Esc. */
+  freeTransform: boolean;
   job?: JobState;
   importing?: number;
   error?: string;
@@ -233,6 +250,7 @@ export interface Actions {
   selectChapter(chapterId: string, mode?: SelectMode): void;
   clearChapterSelection(): void;
   selectBlock(blockId?: string): void;
+  setFreeTransform(on: boolean): void;
   selectRaster(rasterId?: string): void;
   setView(view: ViewMode): void;
   setTool(tool: Tool): void;
@@ -269,6 +287,8 @@ export interface Actions {
   /** Adds a text block and selects it; its layer id. */
   createBlock(bounds: { x: number; y: number; width: number; height: number }): Promise<string | undefined>;
   deleteBlock(layerId: string): Promise<void>;
+  /** The editor's manual "Fit to bubble": the text framed in its speech bubble's inner contour. */
+  fitBlockToBubble(layerId: string, margin?: number): Promise<void>;
   saveConfig(config: Config): Promise<void>;
   dismissError(): void;
   reportError(message: string): void;
@@ -381,6 +401,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     palette: loadPalette(),
     showBlocks: true,
     showRegions: true,
+    freeTransform: false,
   });
   const jobRef = useRef<JobState | undefined>(undefined);
   /** Called after each event of the running job, and when it ends (masked jobs waiting on it). */
@@ -934,6 +955,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       if (patch.typography !== undefined) fields.push("typography", ...(patch.typographyFields ?? []).map((key) => `typography.${key}`));
       if (patch.frame !== undefined) fields.push("frame");
       if (patch.visible !== undefined) fields.push("visible");
+      if (patch.warp !== undefined) fields.push("warp");
+      if (patch.distort !== undefined) fields.push("distort");
       try {
         const page = await client.updateTextBlock({
           projectId: project.id,
@@ -945,6 +968,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           typography: patch.typography,
           frame: patch.frame ?? [],
           visible: patch.visible,
+          warp: patch.warp ?? undefined,
+          distort: patch.distort ?? [],
           fields,
         });
         replacePage(page);
@@ -971,6 +996,21 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       } catch (error) {
         fail(error);
         return undefined;
+      }
+    },
+    [state.project, state.pageId, replacePage, fail],
+  );
+
+  const fitBlockToBubble = useCallback(
+    async (layerId: string, margin?: number) => {
+      const project = state.project;
+      const pageId = state.pageId;
+      if (!project || !pageId) return;
+      try {
+        replacePage(await client.fitTextBlockToBubble({ projectId: project.id, pageId, layerId, margin }));
+        setState((s) => (s.project ? { ...s, project: { ...s.project, canUndo: true, canRedo: false } as Project } : s));
+      } catch (error) {
+        fail(error);
       }
     },
     [state.project, state.pageId, replacePage, fail],
@@ -1164,7 +1204,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         setState((s) => ({ ...s, ...nextSelection(s, pageId, mode), chapterSelection: [], blockId: undefined, rasterId: undefined })),
       selectChapter: (chapterId, mode = "replace") => setState((s) => ({ ...s, ...nextChapterSelection(s, chapterId, mode) })),
       clearChapterSelection: () => setState((s) => (s.chapterSelection.length ? { ...s, chapterSelection: [] } : s)),
-      selectBlock: (blockId) => setState((s) => ({ ...s, blockId, rasterId: blockId ? undefined : s.rasterId })),
+      selectBlock: (blockId) => setState((s) => ({ ...s, blockId, rasterId: blockId ? undefined : s.rasterId, freeTransform: s.freeTransform && blockId === s.blockId })),
+      setFreeTransform: (freeTransform) => setState((s) => ({ ...s, freeTransform: freeTransform && !!s.blockId })),
       selectRaster: (rasterId) => setState((s) => ({ ...s, rasterId, blockId: rasterId ? undefined : s.blockId })),
       setView: (view) => setState((s) => ({ ...s, view })),
       setTool: (tool) => setState((s) => ({ ...s, tool })),
@@ -1225,6 +1266,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       updateBlock,
       createBlock,
       deleteBlock,
+      fitBlockToBubble,
       saveConfig,
       dismissError: () => setState((s) => ({ ...s, error: undefined })),
       reportError: (message) => setState((s) => ({ ...s, error: message })),
@@ -1256,6 +1298,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       updateBlock,
       createBlock,
       deleteBlock,
+      fitBlockToBubble,
       saveConfig,
       setLayerVisibility,
       moveLayer,

@@ -339,7 +339,7 @@ class TextStyle(_message.Message):
     def __init__(self, start: _Optional[int] = ..., end: _Optional[int] = ..., bold: _Optional[bool] = ..., italic: _Optional[bool] = ..., underline: _Optional[bool] = ..., strikethrough: _Optional[bool] = ..., color: _Optional[str] = ..., font: _Optional[str] = ..., scale: _Optional[float] = ..., gradient: _Optional[_Union[Gradient, _Mapping]] = ...) -> None: ...
 
 class TextBlock(_message.Message):
-    __slots__ = ("layer_id", "content_id", "region_id", "balloon_id", "layout_kind", "frame", "bounds", "angle", "source_text", "source_origin", "source_language", "translation", "translation_origin", "translation_language", "ocr_direction", "typography", "visible", "role", "opacity", "translation_styles", "lettering_style", "lettering_weight")
+    __slots__ = ("layer_id", "content_id", "region_id", "balloon_id", "layout_kind", "frame", "bounds", "angle", "source_text", "source_origin", "source_language", "translation", "translation_origin", "translation_language", "ocr_direction", "typography", "visible", "role", "opacity", "translation_styles", "lettering_style", "lettering_weight", "warp", "distort")
     LAYER_ID_FIELD_NUMBER: _ClassVar[int]
     CONTENT_ID_FIELD_NUMBER: _ClassVar[int]
     REGION_ID_FIELD_NUMBER: _ClassVar[int]
@@ -362,6 +362,8 @@ class TextBlock(_message.Message):
     TRANSLATION_STYLES_FIELD_NUMBER: _ClassVar[int]
     LETTERING_STYLE_FIELD_NUMBER: _ClassVar[int]
     LETTERING_WEIGHT_FIELD_NUMBER: _ClassVar[int]
+    WARP_FIELD_NUMBER: _ClassVar[int]
+    DISTORT_FIELD_NUMBER: _ClassVar[int]
     layer_id: str
     content_id: str
     region_id: str
@@ -384,7 +386,17 @@ class TextBlock(_message.Message):
     translation_styles: _containers.RepeatedCompositeFieldContainer[TextStyle]
     lettering_style: str
     lettering_weight: int
-    def __init__(self, layer_id: _Optional[str] = ..., content_id: _Optional[str] = ..., region_id: _Optional[str] = ..., balloon_id: _Optional[str] = ..., layout_kind: _Optional[str] = ..., frame: _Optional[_Iterable[_Union[Point, _Mapping]]] = ..., bounds: _Optional[_Union[Box, _Mapping]] = ..., angle: _Optional[float] = ..., source_text: _Optional[str] = ..., source_origin: _Optional[str] = ..., source_language: _Optional[str] = ..., translation: _Optional[str] = ..., translation_origin: _Optional[str] = ..., translation_language: _Optional[str] = ..., ocr_direction: _Optional[str] = ..., typography: _Optional[_Union[Typography, _Mapping]] = ..., visible: _Optional[bool] = ..., role: _Optional[str] = ..., opacity: _Optional[float] = ..., translation_styles: _Optional[_Iterable[_Union[TextStyle, _Mapping]]] = ..., lettering_style: _Optional[str] = ..., lettering_weight: _Optional[int] = ...) -> None: ...
+    warp: TextWarp
+    distort: _containers.RepeatedCompositeFieldContainer[Point]
+    def __init__(self, layer_id: _Optional[str] = ..., content_id: _Optional[str] = ..., region_id: _Optional[str] = ..., balloon_id: _Optional[str] = ..., layout_kind: _Optional[str] = ..., frame: _Optional[_Iterable[_Union[Point, _Mapping]]] = ..., bounds: _Optional[_Union[Box, _Mapping]] = ..., angle: _Optional[float] = ..., source_text: _Optional[str] = ..., source_origin: _Optional[str] = ..., source_language: _Optional[str] = ..., translation: _Optional[str] = ..., translation_origin: _Optional[str] = ..., translation_language: _Optional[str] = ..., ocr_direction: _Optional[str] = ..., typography: _Optional[_Union[Typography, _Mapping]] = ..., visible: _Optional[bool] = ..., role: _Optional[str] = ..., opacity: _Optional[float] = ..., translation_styles: _Optional[_Iterable[_Union[TextStyle, _Mapping]]] = ..., lettering_style: _Optional[str] = ..., lettering_weight: _Optional[int] = ..., warp: _Optional[_Union[TextWarp, _Mapping]] = ..., distort: _Optional[_Iterable[_Union[Point, _Mapping]]] = ...) -> None: ...
+
+class TextWarp(_message.Message):
+    __slots__ = ("style", "bend")
+    STYLE_FIELD_NUMBER: _ClassVar[int]
+    BEND_FIELD_NUMBER: _ClassVar[int]
+    style: str
+    bend: float
+    def __init__(self, style: _Optional[str] = ..., bend: _Optional[float] = ...) -> None: ...
 
 class Region(_message.Message):
     __slots__ = ("id", "kind", "label", "polygon", "bounds", "confidence")
@@ -724,7 +736,7 @@ class Asset(_message.Message):
     def __init__(self, data: _Optional[bytes] = ..., content_type: _Optional[str] = ..., width: _Optional[int] = ..., height: _Optional[int] = ..., found: _Optional[bool] = ...) -> None: ...
 
 class UpdateTextBlockRequest(_message.Message):
-    __slots__ = ("project_id", "page_id", "layer_id", "source_text", "translation", "typography", "frame", "visible", "fields", "translation_styles")
+    __slots__ = ("project_id", "page_id", "layer_id", "source_text", "translation", "typography", "frame", "visible", "fields", "translation_styles", "warp", "distort")
     PROJECT_ID_FIELD_NUMBER: _ClassVar[int]
     PAGE_ID_FIELD_NUMBER: _ClassVar[int]
     LAYER_ID_FIELD_NUMBER: _ClassVar[int]
@@ -735,6 +747,8 @@ class UpdateTextBlockRequest(_message.Message):
     VISIBLE_FIELD_NUMBER: _ClassVar[int]
     FIELDS_FIELD_NUMBER: _ClassVar[int]
     TRANSLATION_STYLES_FIELD_NUMBER: _ClassVar[int]
+    WARP_FIELD_NUMBER: _ClassVar[int]
+    DISTORT_FIELD_NUMBER: _ClassVar[int]
     project_id: str
     page_id: str
     layer_id: str
@@ -745,7 +759,21 @@ class UpdateTextBlockRequest(_message.Message):
     visible: bool
     fields: _containers.RepeatedScalarFieldContainer[str]
     translation_styles: _containers.RepeatedCompositeFieldContainer[TextStyle]
-    def __init__(self, project_id: _Optional[str] = ..., page_id: _Optional[str] = ..., layer_id: _Optional[str] = ..., source_text: _Optional[str] = ..., translation: _Optional[str] = ..., typography: _Optional[_Union[Typography, _Mapping]] = ..., frame: _Optional[_Iterable[_Union[Point, _Mapping]]] = ..., visible: _Optional[bool] = ..., fields: _Optional[_Iterable[str]] = ..., translation_styles: _Optional[_Iterable[_Union[TextStyle, _Mapping]]] = ...) -> None: ...
+    warp: TextWarp
+    distort: _containers.RepeatedCompositeFieldContainer[Point]
+    def __init__(self, project_id: _Optional[str] = ..., page_id: _Optional[str] = ..., layer_id: _Optional[str] = ..., source_text: _Optional[str] = ..., translation: _Optional[str] = ..., typography: _Optional[_Union[Typography, _Mapping]] = ..., frame: _Optional[_Iterable[_Union[Point, _Mapping]]] = ..., visible: _Optional[bool] = ..., fields: _Optional[_Iterable[str]] = ..., translation_styles: _Optional[_Iterable[_Union[TextStyle, _Mapping]]] = ..., warp: _Optional[_Union[TextWarp, _Mapping]] = ..., distort: _Optional[_Iterable[_Union[Point, _Mapping]]] = ...) -> None: ...
+
+class FitTextBlockToBubbleRequest(_message.Message):
+    __slots__ = ("project_id", "page_id", "layer_id", "margin")
+    PROJECT_ID_FIELD_NUMBER: _ClassVar[int]
+    PAGE_ID_FIELD_NUMBER: _ClassVar[int]
+    LAYER_ID_FIELD_NUMBER: _ClassVar[int]
+    MARGIN_FIELD_NUMBER: _ClassVar[int]
+    project_id: str
+    page_id: str
+    layer_id: str
+    margin: float
+    def __init__(self, project_id: _Optional[str] = ..., page_id: _Optional[str] = ..., layer_id: _Optional[str] = ..., margin: _Optional[float] = ...) -> None: ...
 
 class CreateTextBlockRequest(_message.Message):
     __slots__ = ("project_id", "page_id", "bounds")

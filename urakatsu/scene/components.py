@@ -277,12 +277,36 @@ class TextLayoutKind(str, Enum):
     PARAGRAPH = "paragraph"
 
 
+class TextWarpStyle(str, Enum):
+    """Photoshop's warp-text shapes. ``ARC`` bends the lines round a circle (letters fan out, the
+    sound-effect arch); the others move the letters only up and down (they stay upright)."""
+
+    ARC = "arc"
+    ARCH = "arch"
+    BULGE = "bulge"
+    FLAG = "flag"
+    RISE = "rise"
+
+
+class TextWarp(BaseModel):
+    style: TextWarpStyle = TextWarpStyle.ARC
+    # -1..1: how far the text bends, upward when positive (Photoshop's bend of -100%..100%).
+    bend: float = 0.0
+
+
 class TextLayout(Component):
     KIND: ClassVar[str] = "dev.koharu.layer.text"
     origin: Origin = Field(default_factory=UserOrigin)
     kind: TextLayoutKind
     # Overrides the axes inferred from geometry when a frame is transformed.
     angle_degrees: Optional[float] = None
+    # Set by the user in the editor, never by the pipeline: the warp bends the laid-out text inside
+    # its box, then ``distort`` moves the box's corners (free transform / perspective). Its four
+    # points are where the box's top-left, top-right, bottom-right and bottom-left corners go, in
+    # the box's own axes as fractions of its size, so moving, resizing or rotating the frame keeps
+    # the distortion.
+    warp: Optional[TextWarp] = None
+    distort: Optional[list[Point]] = None
 
 
 class TextAlignment(str, Enum):

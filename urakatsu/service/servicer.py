@@ -188,6 +188,10 @@ class UrakatsuServicer(rpc.UrakatsuServicer):
             patch["frame"] = [{"x": p.x, "y": p.y} for p in request.frame]
         if "visible" in fields:
             patch["visible"] = request.visible
+        if "warp" in fields:
+            patch["warp"] = {"style": request.warp.style, "bend": request.warp.bend} if request.HasField("warp") else None
+        if "distort" in fields:
+            patch["distort"] = [{"x": p.x, "y": p.y} for p in request.distort]
         page = self.workspace.update_text_block(request.project_id, request.page_id, request.layer_id, patch)
         return convert.page_to_proto(page)
 
@@ -195,6 +199,12 @@ class UrakatsuServicer(rpc.UrakatsuServicer):
     async def CreateTextBlock(self, request, context):
         b = request.bounds
         page = self.workspace.create_text_block(request.project_id, request.page_id, {"x": b.x, "y": b.y, "width": b.width, "height": b.height})
+        return convert.page_to_proto(page)
+
+    @guarded
+    async def FitTextBlockToBubble(self, request, context):
+        margin = request.margin if request.HasField("margin") else None
+        page = self.workspace.fit_text_block_to_bubble(request.project_id, request.page_id, request.layer_id, margin)
         return convert.page_to_proto(page)
 
     @guarded

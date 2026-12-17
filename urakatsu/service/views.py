@@ -57,6 +57,11 @@ class TypographyView(BaseModel):
     authored: bool = False  # the user set this style; a pipeline-made one only hints its writing mode
 
 
+class TextWarpView(BaseModel):
+    style: str = "arc"
+    bend: float = 0.0
+
+
 class TextBlockView(BaseModel):
     layer_id: str
     content_id: str
@@ -80,6 +85,8 @@ class TextBlockView(BaseModel):
     visible: bool = True
     opacity: float = 1.0
     role: Optional[str] = None
+    warp: Optional[TextWarpView] = None
+    distort: list[PointView] = Field(default_factory=list)  # box corners as fractions of its size
 
 
 class RegionView(BaseModel):
@@ -263,6 +270,8 @@ def page_view(snapshot: Snapshot, page: str, extra_assets: list[str] | None = No
                 visible=visibility.visible if visibility else True,
                 opacity=visibility.opacity if visibility else 1.0,
                 role=role.role if role else None,
+                warp=TextWarpView(style=layout.warp.style.value, bend=layout.warp.bend) if layout.warp else None,
+                distort=[PointView(x=p.x, y=p.y) for p in layout.distort or []],
             )
         )
 

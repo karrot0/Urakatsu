@@ -31,6 +31,7 @@ from .types import TextAlign, WritingMode
 
 if TYPE_CHECKING:  # pragma: no cover
     from .text_renderer import TextScene
+    from .warp import Distortion
 
 Affine = tuple[float, float, float, float, float, float]
 
@@ -195,6 +196,8 @@ class Layer:
     scene: Optional["TextScene"] = None
     dependencies: list[RenderDependency] = field(default_factory=list)
     element_angle: float = 0.0
+    # Warp text / free transform of a text layer, in its local (layout) axes before ``placement``.
+    distortion: Optional["Distortion"] = None
 
     def raster_image(self) -> Optional[RasterImage]:
         return self.raster
@@ -305,6 +308,7 @@ class Frame:
             scene=layer.scene,
             dependencies=list(layer.dependencies),
             element_angle=layer.element_angle,
+            distortion=layer.distortion,
         )
         return Frame(
             revision=self.revision,
@@ -354,6 +358,8 @@ def _draw_runs(canvas: skia.Canvas, runs, matrix: Affine) -> None:
 def _draw_layer_content(canvas: skia.Canvas, layer: Layer, matrix: Affine) -> None:
     if layer.raster is not None:
         _draw_raster(canvas, layer.raster, layer, matrix)
+    elif layer.scene is not None and layer.distortion is not None:
+        _draw_distorted(canvas, layer, matrix)
     elif layer.scene is not None:
         passes = getattr(layer.scene, "passes", None)
         if not passes:
@@ -376,13 +382,100 @@ def _draw_layer_content(canvas: skia.Canvas, layer: Layer, matrix: Affine) -> No
                 canvas.restore()
 
 
-def _gradient_shader(gradient):
-    """A Skia shader for a ``GradientPaint`` (layout coordinates; draw under the layout's matrix)."""
+def _gradient_shader(gradient, local: Optional[skia.Matrix] = None):
+    """A Skia shader for a ``GradientPaint`` (layout coordinates; draw under the layout's matrix, or
+    give the run's own ``local`` matrix when the outlines are already in layout coordinates)."""
     colors = [_to_skia_color(color) for color in gradient.colors]
     positions = list(gradient.positions)
+    extra = {"localMatrix": local} if local is not None else {}
     if gradient.kind == "radial":
-        return skia.GradientShader.MakeRadial(center=gradient.start, radius=gradient.radius, colors=colors, positions=positions, mode=skia.TileMode.kClamp)
-    return skia.GradientShader.MakeLinear(points=[gradient.start, gradient.end], colors=colors, positions=positions, mode=skia.TileMode.kClamp)
+        return skia.GradientShader.MakeRadial(center=gradient.start, radius=gradient.radius, colors=colors, positions=positions, mode=skia.TileMode.kClamp, **extra)
+    return skia.GradientShader.MakeLinear(points=[gradient.start, gradient.end], colors=colors, positions=positions, mode=skia.TileMode.kClamp, **extra)
+
+
+def _glyph_affine(run) -> Affine:
+    """Glyph space (font units, y up) to the run's space at the origin: scale to pixels, flip to y
+    down, then the synthetic italic skew."""
+    scale = run.font_size / run.font.units_per_em
+    matrix: Affine = (scale, 0.0, 0.0, -scale, 0.0, 0.0)
+    if run.glyph_skew is not None:
+        matrix = affine_mul((1.0, 0.0, -run.glyph_skew, 1.0, 0.0, 0.0), matrix)
+    return matrix
+
+
+def distorted_run_path(run, distortion: "Distortion") -> skia.Path:
+    """A glyph run's outlines, or a decoration bar (grown by its dilation), in layout coordinates
+    after the layer's warp and free transform."""
+    combined = skia.Path()
+    if hasattr(run, "rect"):
+        x0, y0, x1, y1 = run.rect
+        grow = run.dilation
+        combined.addRect(skia.Rect.MakeLTRB(x0 - grow, y0 - grow, x1 + grow, y1 + grow))
+    else:
+        glyph = _glyph_affine(run)
+        for glyph_id, x, y in run.glyphs:
+            outline = _glyph_path(run.font, glyph_id)
+            if not outline.isEmpty():
+                combined.addPath(outline, _skia_matrix(affine_mul(affine_translate(x, y), glyph)))
+    if combined.isEmpty():
+        return combined
+    return distortion.path(combined, _skia_matrix(run.transform))
+
+
+def _distorted_paint(run, distortion: "Distortion") -> tuple[skia.Paint, Optional[skia.Paint]]:
+    """Fill, and the synthetic-bold stroke if any, for a distorted run (outlines in layout space)."""
+    gradient = getattr(run, "gradient", None)
+    shader = _gradient_shader(gradient, _skia_matrix(run.transform)) if gradient is not None else None
+    fill = skia.Paint()
+    fill.setAntiAlias(True)
+    fill.setStyle(skia.Paint.kFill_Style)
+    if shader is not None:
+        fill.setShader(shader)
+    else:
+        fill.setColor(_to_skia_color(run.color))
+    stroke = None
+    if not hasattr(run, "rect") and run.embolden > 0.0:
+        stroke = skia.Paint(fill)
+        stroke.setStyle(skia.Paint.kStroke_Style)
+        stroke.setStrokeWidth(2.0 * run.embolden * distortion.scale())
+        stroke.setStrokeJoin(skia.Paint.kRound_Join)
+        stroke.setStrokeCap(skia.Paint.kRound_Cap)
+    return fill, stroke
+
+
+def _draw_distorted(canvas: skia.Canvas, layer: Layer, matrix: Affine) -> None:
+    """A warped or freely transformed text layer: each pass's runs mapped point by point in layout
+    space, then drawn under the placement. A pass's offset (drop shadow) is applied after the map, so
+    the shadow keeps its direction on the page."""
+    distortion = layer.distortion
+    passes = getattr(layer.scene, "passes", None) or [None]
+    scale = math.hypot(matrix[0], matrix[1]) or 1.0
+    for text_pass in passes:
+        runs = layer.scene.runs if text_pass is None else text_pass.runs
+        dx, dy = text_pass.offset if text_pass is not None else (0.0, 0.0)
+        need_layer = text_pass is not None and (text_pass.blur_px > 0.0 or text_pass.opacity < 1.0)
+        if need_layer:
+            layer_paint = skia.Paint()
+            layer_paint.setAlphaf(min(max(text_pass.opacity, 0.0), 1.0))
+            if text_pass.blur_px > 0.0:
+                sigma = max(text_pass.blur_px * scale * 0.5, 0.1)
+                layer_paint.setImageFilter(skia.ImageFilters.Blur(sigma, sigma))
+            canvas.saveLayer(None, layer_paint)
+        for run in runs:
+            path = distorted_run_path(run, distortion)
+            if path.isEmpty():
+                continue
+            if dx or dy:
+                path.offset(dx, dy)
+            fill, stroke = _distorted_paint(run, distortion)
+            canvas.save()
+            canvas.concat(_skia_matrix(matrix))
+            if stroke is not None:
+                canvas.drawPath(path, stroke)
+            canvas.drawPath(path, fill)
+            canvas.restore()
+        if need_layer:
+            canvas.restore()
 
 
 def _draw_decoration(canvas: skia.Canvas, run, matrix: Affine) -> None:

@@ -35,6 +35,8 @@ service Urakatsu {
   rpc UpdateTextBlock(UpdateTextBlockRequest) returns (Page);
   rpc CreateTextBlock(CreateTextBlockRequest) returns (Page);
   rpc DeleteTextBlock(TextBlockRef) returns (Page);
+  // Manual only (the editor's "Fit to bubble"): frames the text in its speech bubble's inner contour.
+  rpc FitTextBlockToBubble(FitTextBlockToBubbleRequest) returns (Page);
 
   // Layers of any kind (text or raster), as the layers panel and paint tools edit them.
   rpc SetLayerVisibility(LayerVisibilityRequest) returns (Page);
@@ -257,6 +259,17 @@ message TextBlock {
   // `typography.font_weight`, when set, win over them.
   string lettering_style = 21;
   optional int32 lettering_weight = 22;
+  TextWarp warp = 23;               // unset: straight text
+  // Free transform / perspective: where the box's top-left, top-right, bottom-right and bottom-left
+  // corners go, in the box's own axes as fractions of its size (0,0 1,0 1,1 0,1 is none). Empty: none.
+  repeated Point distort = 24;
+}
+
+// Warped text (Photoshop's warp text): arc bends the lines round a circle, the letters fanning out
+// (sound effects); arch, bulge, flag and rise move the letters up and down only.
+message TextWarp {
+  string style = 1;                 // arc | arch | bulge | flag | rise
+  double bend = 2;                  // -1..1, upward when positive
 }
 
 message Region {
@@ -475,9 +488,18 @@ message UpdateTextBlockRequest {
   Typography typography = 6;        // applied when "typography" is listed in fields
   repeated Point frame = 7;         // applied when "frame" is listed in fields
   optional bool visible = 8;
-  repeated string fields = 9;       // which of: source_text, translation, typography, frame, visible
+  repeated string fields = 9;       // which of: source_text, translation, typography, frame, visible, warp, distort
   // Sent with "translation": its rich text. A translation sent without styles is plain.
   repeated TextStyle translation_styles = 10;
+  TextWarp warp = 11;               // applied when "warp" is listed; unset or a zero bend removes it
+  repeated Point distort = 12;      // applied when "distort" is listed; empty removes it
+}
+
+message FitTextBlockToBubbleRequest {
+  string project_id = 1;
+  string page_id = 2;
+  string layer_id = 3;
+  optional double margin = 4;       // inset from the bubble's edge, in page pixels; unset picks one from its size
 }
 
 message CreateTextBlockRequest {

@@ -3,7 +3,7 @@
 
 import { memo } from "react";
 
-import { Blend, Brush, Eraser, Hand, Lasso, MousePointer2, Pipette, RotateCw, Sparkles, SquareDashed, Type, WandSparkles, type LucideIcon } from "lucide-react";
+import { Blend, Brush, Eraser, Hand, Lasso, MousePointer2, Pipette, RotateCw, Sparkles, SquareDashed, Stamp, Type, WandSparkles, type LucideIcon } from "lucide-react";
 
 import { cn } from "cn";
 
@@ -16,6 +16,7 @@ export const TOOL_INFO: Record<Tool, { label: string; icon: LucideIcon }> = {
   text: { label: "Text", icon: Type },
   draw: { label: "Brush", icon: Brush },
   eraser: { label: "Eraser", icon: Eraser },
+  clone: { label: "Clone stamp", icon: Stamp },
   color_picker: { label: "Color picker", icon: Pipette },
   remove: { label: "Remove text", icon: Sparkles },
   decensor: { label: "Decensor", icon: Blend },
@@ -24,7 +25,7 @@ export const TOOL_INFO: Record<Tool, { label: string; icon: LucideIcon }> = {
   rotate: { label: "Rotate view", icon: RotateCw },
 };
 
-const ORDER: Tool[] = ["select", "text", "draw", "eraser", "color_picker", "remove", "decensor", "fill", "pan", "rotate"];
+const ORDER: Tool[] = ["select", "text", "draw", "eraser", "clone", "color_picker", "remove", "decensor", "fill", "pan", "rotate"];
 
 const FILL_SHAPES: { shape: FillShape; label: string; icon: LucideIcon }[] = [
   { shape: "rect", label: "Rectangle selection", icon: SquareDashed },
@@ -34,7 +35,7 @@ const FILL_SHAPES: { shape: FillShape; label: string; icon: LucideIcon }[] = [
 const TOOL_BUTTON =
   "my-px grid cursor-pointer place-items-center rounded-[10px] bg-transparent [transition:background-color_20ms_ease-in,color_100ms_ease-out] focus-visible:shadow-focus focus-visible:outline-none disabled:pointer-events-none disabled:opacity-30";
 
-export const isBrushTool = (tool: Tool) => tool === "draw" || tool === "eraser" || tool === "remove" || tool === "decensor";
+export const isBrushTool = (tool: Tool) => tool === "draw" || tool === "eraser" || tool === "clone" || tool === "remove" || tool === "decensor";
 
 export function maxBrush(width: number, height: number): number {
   return Math.max(128, Math.round(Math.max(width, height) / 8));
@@ -140,6 +141,7 @@ function BrushSize({ max }: { max: number }) {
         </div>
         <Slider label="Brush size" min={MIN_BRUSH} max={max} value={size} onChange={set} />
         <p className="text-xs tracking-[0.005em] text-fg-3">{keys}, or Alt + scroll on the canvas, also change the size.</p>
+        {ws.tool === "clone" && <CloneOptions />}
         <div className="flex flex-col gap-1.5 pt-2 shadow-[inset_0_1px_0_var(--border-soft)]">
           <span className="text-xs tracking-[0.005em] text-fg-2">Pen pressure</span>
           <label className="flex items-center justify-between gap-2 text-xs text-fg-2">
@@ -154,5 +156,34 @@ function BrushSize({ max }: { max: number }) {
         </div>
       </div>
     </Popover>
+  );
+}
+
+/** The clone stamp's own settings: Photoshop's hardness, opacity, Aligned and Sample. */
+function CloneOptions() {
+  const ws = useWorkspace();
+  const hardness = Math.round((ws.brush.hardness ?? 1) * 100);
+  const opacity = Math.round((ws.brush.opacity ?? 1) * 100);
+  return (
+    <div className="flex flex-col gap-1.5 pt-2 shadow-[inset_0_1px_0_var(--border-soft)]">
+      <span className="text-xs tracking-[0.005em] text-fg-2">Clone stamp</span>
+      <label className="flex items-center justify-between gap-2 text-xs text-fg-2">
+        Hardness <span className="tabular-nums text-fg-3">{hardness}%</span>
+      </label>
+      <Slider label="Clone stamp hardness" min={0} max={100} value={hardness} onChange={(value) => ws.setBrush({ ...ws.brush, hardness: value / 100 })} />
+      <label className="flex items-center justify-between gap-2 text-xs text-fg-2">
+        Opacity <span className="tabular-nums text-fg-3">{opacity}%</span>
+      </label>
+      <Slider label="Clone stamp opacity" min={1} max={100} value={opacity} onChange={(value) => ws.setBrush({ ...ws.brush, opacity: value / 100 })} />
+      <label className="flex items-center justify-between gap-2 text-xs text-fg-2">
+        Aligned
+        <Switch label="The source moves with each stroke" checked={ws.brush.cloneAligned ?? true} onChange={(on) => ws.setBrush({ ...ws.brush, cloneAligned: on })} />
+      </label>
+      <label className="flex items-center justify-between gap-2 text-xs text-fg-2">
+        Sample all layers
+        <Switch label="Sample the page as shown, not just the layer" checked={ws.brush.cloneAll ?? true} onChange={(on) => ws.setBrush({ ...ws.brush, cloneAll: on })} />
+      </label>
+      <p className="text-xs tracking-[0.005em] text-fg-3">Alt + click sets the source, then paint to copy it.</p>
+    </div>
   );
 }

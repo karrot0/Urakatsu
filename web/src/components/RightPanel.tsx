@@ -10,6 +10,8 @@ import {
   Brush,
   ChevronDown,
   Eye,
+  MessageCircle,
+  Move3d,
   EyeOff,
   Image as ImageIcon,
   Layers3,
@@ -40,6 +42,8 @@ import { Badge } from "./ui";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { TitleBarInset } from "./WindowControls";
 import { features } from "../edition";
+import { format } from "../shortcuts";
+import { WARP_STYLES } from "../warp";
 
 const PANEL_TAB = "inline-flex h-[30px] flex-1 cursor-pointer items-center justify-center gap-1 rounded-control text-fg-2 transition-colors duration-[20ms] ease-in focus-visible:outline-none focus-visible:shadow-focus";
 const TAB_LABEL = "in-data-[shell=windows]:@max-[26rem]:sr-only";
@@ -294,7 +298,84 @@ function TypeInspector() {
           />
         </InspectorField>
       </div>
+      <ShapeFields block={block} />
     </section>
+  );
+}
+
+const WARP_OPTIONS: Option[] = [{ value: "none", label: "None" }, ...WARP_STYLES.map(({ value, label }) => ({ value, label }))];
+
+/** Warp text (a shape and a bend), free transform, and the manual fit of the text to its speech bubble. */
+function ShapeFields({ block }: { block?: TextBlock }) {
+  const ws = useWorkspace();
+  const disabled = !block;
+  const saved = block?.warp && block.warp.bend ? block.warp : undefined;
+  const [bend, setBend] = useState(Math.round((saved?.bend ?? 0) * 100));
+  useEffect(() => setBend(Math.round((saved?.bend ?? 0) * 100)), [saved?.bend, block?.layerId]);
+  const setWarp = (style: string, percent: number) => {
+    if (!block) return;
+    void ws.updateBlock(block.layerId, { warp: style === "none" || !percent ? null : { style, bend: percent / 100 } });
+  };
+  const style = saved?.style || "none";
+  const distorted = (block?.distort.length ?? 0) === 4;
+  const freeTransform = ws.freeTransform && !!block && ws.blockId === block.layerId;
+  return (
+    <>
+      <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_72px] gap-1">
+        <InspectorField label="Warp">
+          {/* A shape picked for straight text starts at Photoshop's default bend, 50%. */}
+          <Select size="sm" label="Warp" disabled={disabled} value={style} options={WARP_OPTIONS} onChange={(next) => setWarp(next, next === "none" ? 0 : bend || 50)} />
+        </InspectorField>
+        <InspectorField label="Bend">
+          <NumberField
+            label="Bend"
+            stepper={false}
+            disabled={disabled || !saved}
+            value={saved ? bend : null}
+            placeholder="0"
+            min={-100}
+            max={100}
+            step={5}
+            onCommit={(percent) => setWarp(style, percent ?? 0)}
+            suffix={<span className="grid w-6 flex-none place-items-center text-fg-3 shadow-[inset_1px_0_0_var(--border)]">%</span>}
+          />
+        </InspectorField>
+      </div>
+      {saved && <Slider label="Bend" min={-100} max={100} value={bend} disabled={disabled} onChange={setBend} onCommit={(percent) => setWarp(style, percent)} />}
+      <div className="flex min-w-0 flex-wrap gap-1">
+        <Tooltip content="Lay the text out in the inner contour of its speech bubble">
+          <Button size="xs" variant="outline" disabled={disabled} onClick={() => block && void ws.fitBlockToBubble(block.layerId)}>
+            <MessageCircle size={12} /> Fit to bubble
+          </Button>
+        </Tooltip>
+        <Tooltip
+          content={
+            <>
+              Drag the corners freely, Alt for perspective <kbd>{format(ws.shortcuts.free_transform)}</kbd>
+            </>
+          }
+        >
+          <Button
+            size="xs"
+            variant={freeTransform ? "default" : "outline"}
+            aria-pressed={freeTransform}
+            disabled={disabled}
+            onClick={() => {
+              if (!block) return;
+              if (ws.tool !== "select") ws.setTool("select");
+              ws.setFreeTransform(!freeTransform);
+            }}
+          >
+            <Move3d size={12} /> Free transform
+          </Button>
+        </Tooltip>
+        {distorted && (
+          <Button size="xs" variant="ghost" disabled={disabled} onClick={() => block && void ws.updateBlock(block.layerId, { distort: [] })}>
+            Reset transform
+          </Button>
+        )}
+      </div>
+    </>
   );
 }
 

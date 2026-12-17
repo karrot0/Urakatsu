@@ -597,3 +597,46 @@ def geometry_frame(geometry: Geometry, angle_degrees: Optional[float] = None) ->
         bounds=LayoutBox(x=center_x - width * 0.5, y=center_y - height * 0.5, width=width, height=height),
         angle_degrees=math.degrees(math.atan2(top[1], top[0])),
     )
+
+
+def bubble_margin(polygon: Sequence[Point]) -> float:
+    """The default inset of text from a bubble's edge: 7% of its smaller side, at least 4 pixels."""
+    xs = [p[0] for p in polygon]
+    ys = [p[1] for p in polygon]
+    return max(4.0, 0.07 * min(max(xs) - min(xs), max(ys) - min(ys)))
+
+
+def inset_polygon(polygon: Sequence[Point], margin: float) -> Polygon:
+    """The part of ``polygon`` at least ``margin`` pixels inside its edge, as a simplified polygon.
+
+    Made by rasterizing the polygon and thresholding its distance transform, so a speech bubble's
+    thin tail (narrower than twice the margin) drops away and only the round inner contour is left.
+    Empty when nothing is that far inside."""
+    import cv2
+    import numpy as np
+
+    if len(polygon) < 3:
+        return []
+    xs = [p[0] for p in polygon]
+    ys = [p[1] for p in polygon]
+    left, top = math.floor(min(xs)) - 2, math.floor(min(ys)) - 2
+    width = math.ceil(max(xs)) - left + 3
+    height = math.ceil(max(ys)) - top + 3
+    # Large bubbles are traced at a reduced scale: the contour needs no more than ~512 px across.
+    scale = min(1.0, 512.0 / max(width, height))
+    mask = np.zeros((max(1, round(height * scale)), max(1, round(width * scale))), dtype=np.uint8)
+    points = np.array([[(x - left) * scale, (y - top) * scale] for x, y in polygon], dtype=np.float64)
+    cv2.fillPoly(mask, [np.round(points * 16).astype(np.int32)], 255, lineType=cv2.LINE_8, shift=4)
+    distance = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+    inside = (distance > max(margin, 0.0) * scale).astype(np.uint8)
+    contours, _ = cv2.findContours(inside, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        return []
+    best = max(contours, key=cv2.contourArea)
+    simplified = cv2.approxPolyDP(best, max(0.75, cv2.arcLength(best, True) * 0.004), True)
+    if len(simplified) < 3:
+        return []
+    result = [(float(x) / scale + left, float(y) / scale + top) for [[x, y]] in simplified]
+    # Clockwise in y-down page space (the renderer's orientation for frames), as the detector writes.
+    area = sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in zip(result, result[1:] + result[:1]))
+    return result if area > 0 else result[::-1]
