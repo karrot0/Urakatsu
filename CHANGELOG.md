@@ -1,3 +1,10 @@
+## [0.2.1](https://github.com/karrot0/Urakatsu/compare/v0.2.0..v0.2.1) - 2026-12-17
+
+### 🐛 Bug Fixes
+
+- *(agents)* Allow Antigravity's own Urakatsu tools titled "MCP Tool <name>" - ([f8417b4](https://github.com/karrot0/Urakatsu/commit/f8417b4fbfa1f090234c9287aecaef754eec7890))
+
+
 ## [0.2.0](https://github.com/karrot0/Urakatsu/compare/v0.1.0..v0.2.0) - 2026-12-17
 
 ### ⛰️  Features
