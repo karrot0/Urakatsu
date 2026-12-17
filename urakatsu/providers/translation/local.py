@@ -55,6 +55,8 @@ N_CTX = 8192
 # Tokens kept for a page image through a vision projector, and spare room for the count.
 IMAGE_RESERVE = 1600
 FIT_MARGIN = 64
+# The temperature (at least) a page is asked again at after its answer left a text blank.
+RETRY_TEMPERATURE = 0.4
 
 
 @dataclass
@@ -116,7 +118,7 @@ def sampling_options(descriptor: LocalModelDescriptor, overrides: GenerationConf
         top_k=pick("top_k"),
         top_p=pick("top_p"),
         min_p=pick("min_p"),
-        repeat_penalty=float(pick("repeat_penalty", 1.2)),
+        repeat_penalty=float(pick("repeat_penalty", 1.0)),
         frequency_penalty=float(pick("frequency_penalty", 0.0)),
         presence_penalty=float(pick("presence_penalty", 0.0)),
     )
@@ -167,6 +169,13 @@ class LocalTranslator(TranslatorProvider):
             return await asyncio.to_thread(remote.translate, request, generation)
 
         return {"_translate": translate}
+
+    def retry_generation(self, generation: GenerationConfig) -> GenerationConfig:
+        """A page asked again after a blank text: a local model decodes (near) greedily and would answer
+        the same, so it is asked again warmer (Koharu falls back at 0.4, then 0.8, as Whisper does)."""
+        descriptor = descriptor_for(self.model_id())
+        temperature = sampling_options(descriptor, generation).temperature
+        return generation.model_copy(update={"temperature": max(temperature, RETRY_TEMPERATURE)})
 
     def installed_model(self) -> Optional[str]:
         """The selected model when it came from the Models page (built-in ones are in ``MODELS``)."""
@@ -267,7 +276,8 @@ class LocalTranslator(TranslatorProvider):
         system, payload = await asyncio.to_thread(self._fit, request, enable_thinking, options.max_tokens)
         schema = prompt.output_schema(len(request.segments), request.summarize)
         text = await asyncio.to_thread(
-            self._infer, system, payload, request.image, enable_thinking, schema, options
+            self._infer, system, payload, request.image, enable_thinking, schema, options,
+            request.target_language.template_tag,
         )
         return prompt.translations(self.id, text, request.segments)
 
@@ -280,7 +290,11 @@ class LocalTranslator(TranslatorProvider):
             system, payload = prompt.prompts(request)
             if server is None:
                 return system, payload
-            rendered = self._render([{"role": "system", "content": system}, {"role": "user", "content": payload}], enable_thinking)
+            rendered = self._render(
+                [{"role": "system", "content": system}, {"role": "user", "content": payload}],
+                enable_thinking,
+                request.target_language.template_tag,
+            )
             if server.count_tokens(server.strip_bos(rendered)) <= room or not request.trim():
                 return system, payload
 
@@ -292,6 +306,7 @@ class LocalTranslator(TranslatorProvider):
         enable_thinking: bool,
         schema: dict,
         options: _Sampling,
+        target_lang: Optional[str] = None,
     ) -> str:
         server = self._server
         if server is None:
@@ -304,7 +319,9 @@ class LocalTranslator(TranslatorProvider):
             image.convert("RGB").save(buffer, format="PNG")
             images.append(buffer.getvalue())
             content = f"{server.media_marker}\n{payload}"
-        prompt_text = self._render([{"role": "system", "content": system}, {"role": "user", "content": content}], enable_thinking)
+        prompt_text = self._render(
+            [{"role": "system", "content": system}, {"role": "user", "content": content}], enable_thinking, target_lang
+        )
         return server.complete(
             server.strip_bos(prompt_text),
             images=images,
@@ -320,8 +337,10 @@ class LocalTranslator(TranslatorProvider):
             presence_penalty=options.presence_penalty,
         )
 
-    def _render(self, messages: list[dict], enable_thinking: bool) -> str:
-        """The GGUF chat template with ``add_generation_prompt`` and ``enable_thinking`` (``ChatTemplate::render``)."""
+    def _render(self, messages: list[dict], enable_thinking: bool, target_lang: Optional[str] = None) -> str:
+        """The GGUF chat template with ``add_generation_prompt``, ``enable_thinking`` and ``target_lang``
+        (``ChatTemplate::render``). ``target_lang`` is only read by some templates (PLaMo 3 Translate);
+        it is undefined for the others when unset."""
         from jinja2.ext import loopcontrols
         from jinja2.sandbox import ImmutableSandboxedEnvironment
 
@@ -338,6 +357,7 @@ class LocalTranslator(TranslatorProvider):
             messages=messages,
             add_generation_prompt=True,
             enable_thinking=enable_thinking,
+            **({"target_lang": target_lang} if target_lang is not None else {}),
             bos_token=self._bos,
             eos_token=self._eos,
             tools=[],

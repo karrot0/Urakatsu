@@ -68,6 +68,16 @@ class Language(Enum):
     def aliases(self) -> tuple[str, ...]:
         return self.value[2]
 
+    @property
+    def template_tag(self) -> str:
+        """The tag a chat template reads as ``target_lang`` (PLaMo 3 Translate): the language and
+        the script it is named by, without the region, in lower case: ``ja``, ``zh-hans``, ``pt``."""
+        if self is Language.CHINESE_SIMPLIFIED:
+            return "zh-hans"
+        if self is Language.CHINESE_TRADITIONAL:
+            return "zh-hant"
+        return self.tag.split("-")[0].lower()
+
     def __str__(self) -> str:
         return self.display_name
 

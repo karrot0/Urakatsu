@@ -9,7 +9,10 @@ settings under ``translation`` and implements ``_translate``. The public
 - the page image is kept (and resized) only when the model can see images;
 - a model that turns out to read no images gets the request again without the page image
   (``rejects_images``; Koharu 0.99 does the same), and no image from then on;
-- the reply must contain exactly one translation per input segment.
+- the reply must contain exactly one translation per input segment;
+- a page whose reply leaves a text blank (the source was not) is asked once more
+  (``retry_generation``; Koharu 0.122.5), since a sentence split over balloons can end sooner in
+  the target and leave the last one empty.
 """
 
 from __future__ import annotations
@@ -27,6 +30,11 @@ from .model import Model
 
 if TYPE_CHECKING:  # pragma: no cover
     import httpx
+
+
+def leaves_blank(sources: list[str], translated: list[str]) -> bool:
+    """Whether any translation is blank while its source segment is not."""
+    return any(source.strip() and not str(text).strip() for source, text in zip(sources, translated))
 
 
 class TranslationSettings(ProviderSettings):
@@ -97,7 +105,16 @@ class TranslatorProvider(TranslationProvider):
             translated = await self._dispatch(request, generation)
         if len(translated) != expected:
             raise SegmentCountError(self.id, expected, len(translated))
+        if leaves_blank(request.segments, translated):
+            translated = await self._dispatch(request, self.retry_generation(generation))
+            if len(translated) != expected:
+                raise SegmentCountError(self.id, expected, len(translated))
         return translated
+
+    def retry_generation(self, generation: GenerationConfig) -> GenerationConfig:
+        """The settings for asking a page again after a blank text. Hosted models sample, so the
+        same settings can fill every text the next time; local models override this to warm up."""
+        return generation
 
     async def _dispatch(self, request: TranslationRequest, generation: GenerationConfig) -> list[str]:
         """Runs ``_translate``; hosted providers override it to rotate API keys."""

@@ -18,7 +18,8 @@ Settings, then Pipeline, then Storage (also offered by the Windows setup).
 
 ## The Models page
 
-Only the built-in defaults are named in code. The Models page, like LM Studio's Discover,
+Only the defaults and a few curated local translation models (see below) are named in code.
+The Models page, like LM Studio's Discover,
 searches Hugging Face per runtime (llama.cpp GGUF, stable-diffusion.cpp, PyTorch, ONNX), and
 for every repository:
 
@@ -91,3 +92,18 @@ Providers.
 Imported and downloaded pages are stored as they arrive (JPEG, PNG or WebP).
 Settings, then Pipeline, then Storage can store PNG pages as lossless WebP instead: about 15%
 smaller, with identical pixels.
+## Local translation models
+
+Built in, besides the default Gemma 4 12B Instruct (`gemma4-12b-it`), and downloaded on first
+use at pinned revisions:
+
+- **Qwen 4 35B A3B Uncensored** (`qwen4-35b-a3b-uncensored`, HauhauCS Balanced, reasoning and
+  vision; Q4_K_P by default).
+- **PLaMo 3 Translate** 0.8B, 2B, 8B and 31B (`plamo-3-translate-<size>`, text only, greedy
+  decoding). Their chat template reads the target language as `target_lang` (`ja`, `en`,
+  `zh-hans`, `pt`), which Urakatsu passes on every request.
+
+Local models apply no repeat penalty unless Settings sets one, because it falls on the quote
+that opens each text of the JSON answer and leaves texts blank. A page whose answer still
+leaves a text blank is asked once more (a local model at a higher temperature, since it would
+answer the same way otherwise).
