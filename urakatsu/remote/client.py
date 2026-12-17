@@ -13,6 +13,10 @@ its runtime, so a remote run produces what a local one would.
 - A model the user installed from the Models page goes along with the load request
   (``installed``): the worker has none of the app's installs. On the ``cloud`` runtime, Urakatsu Cloud and the account key
   instead (``cloud``).
+- Settings that shape each call rather than the model (``Provider.request_settings``: a diffusion
+  model's prompt, steps or working size) also go with every inpainting and censor bar call
+  (``options``), and the worker leaves them out of the model's identity: changing one does not
+  load the model on the worker again. Urakatsu Cloud gets none, as it runs its own settings.
 - A file a setting names on this machine (``Provider.remote_files``, a LoRA) is sent before the
   load, in ``UPLOAD_PART`` parts, unless the worker already has it; the setting then names the
   worker's copy (``upload:<sha256>/<name>``).
@@ -395,6 +399,12 @@ class RemoteModel:
             raise ProcessingError(f"the worker returned {len(texts)} texts for {len(crops)} crops")
         return [str(text) for text in texts]
 
+    def options(self) -> dict[str, str]:
+        """The call's share of the settings (``Provider.request_options``), for a worker."""
+        if self.on_cloud or not self.provider.request_settings:
+            return {}
+        return {"options": json.dumps(self.provider.request_options(), ensure_ascii=False)}
+
     def inpaint(self, image: Image.Image, mask: np.ndarray) -> Image.Image:
         return self._inpaint(image, mask, {})
 
@@ -403,14 +413,14 @@ class RemoteModel:
 
     def _inpaint(self, image: Image.Image, mask: np.ndarray, data: dict[str, str]) -> Image.Image:
         files = {"image": ("image.png", wire.encode_image(image), wire.PNG), "mask": ("mask.npz", wire.encode_array(mask), wire.NPZ)}
-        return wire.decode_image(self._call("inpaint", files=files, data=data))
+        return wire.decode_image(self._call("inpaint", files=files, data={**data, **self.options()}))
 
     def detect_censorship(self, image: Image.Image) -> np.ndarray:
         return wire.decode_array(self._call("detect_censorship", files={"image": ("page.png", wire.encode_image(image), wire.PNG)}))
 
     def reconstruct(self, image: Image.Image, mask: np.ndarray, white: bool) -> Image.Image:
         files = {"image": ("crop.png", wire.encode_image(image), wire.PNG), "mask": ("mask.npz", wire.encode_array(mask), wire.NPZ)}
-        return wire.decode_image(self._call("decensor", files=files, data={"white": "true" if white else "false"}))
+        return wire.decode_image(self._call("decensor", files=files, data={"white": "true" if white else "false", **self.options()}))
 
     def colorize(self, image: Image.Image, reference: Optional[Image.Image] = None) -> Image.Image:
         files = {"image": ("page.png", wire.encode_image(image), wire.PNG)}

@@ -92,6 +92,8 @@ class Flux2KleinDecensorProvider(DecensorProvider, Flux2KleinProvider):
     name: ClassVar[str] = "FLUX.2 Klein 9B"
     description: ClassVar[str] = "Reconstructs the art under censor bars with Klein 9B and a bar LoRA, or any installed FLUX.2 model."
     Settings: ClassVar[type[ProviderSettings]] = Flux2KleinDecensorSettings
+    # The LoRA stays with the model: it decides ``sd-server``'s LoRA folder when it starts.
+    request_settings: ClassVar[frozenset[str]] = frozenset({"prompt", "white_prompt", "steps", "cfg_scale", "strength"})
     _checked_lora: Optional[Path] = None
 
     def _lora(self) -> Optional[Path]:

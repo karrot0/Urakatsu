@@ -120,6 +120,10 @@ class Provider(ABC):
     catalog_queries: ClassVar[tuple[str, ...]] = ()
     # Whether the provider can run on a Urakatsu worker (the ``remote`` runtime).
     remotable: ClassVar[bool] = False
+    # Settings that shape each call (a prompt, the sampling steps), not the loaded model. A worker
+    # leaves them out of the model's identity and takes their values with each call
+    # (``request_options``), so changing them does not load a diffusion model there again.
+    request_settings: ClassVar[frozenset[str]] = frozenset()
 
     @classmethod
     def accepts(cls, facts: "ModelFacts") -> Optional[str]:
@@ -171,6 +175,23 @@ class Provider(ABC):
         from urakatsu.remote.client import CONNECTION_SETTINGS
 
         return self.settings.model_dump(mode="json", exclude=CONNECTION_SETTINGS)
+
+    def request_options(self) -> dict[str, Any]:
+        """The values of ``request_settings``, which go to a worker with each call."""
+        settings = self.settings.model_dump(mode="json")
+        return {name: settings[name] for name in sorted(self.request_settings) if name in settings}
+
+    def use_request_options(self, options: dict[str, Any]) -> None:
+        """On a worker: the app's ``request_options`` for the calls that follow, on the model as loaded."""
+        current = self.settings.model_dump(mode="json")
+        update = {name: value for name, value in options.items() if name in self.request_settings and current.get(name) != value}
+        if not update:
+            return
+        self.settings = self.Settings.model_validate({**current, **update})
+        self._settings_changed()
+
+    def _settings_changed(self) -> None:
+        """Hook: ``use_request_options`` changed settings while the model may be loaded."""
 
     # -- metadata -----------------------------------------------------------------------------
 

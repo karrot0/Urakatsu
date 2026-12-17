@@ -10,10 +10,10 @@ API (every route needs ``Authorization: Bearer <token>`` unless the worker runs 
     DELETE /v1/models/{id}              unloads it
     POST   /v1/models/{id}/detect       image (PNG)                             -> job
     POST   /v1/models/{id}/recognize    crops (PNG, repeated)                   -> job
-    POST   /v1/models/{id}/inpaint      image (PNG), mask (npz), fill?, prompt? -> job
+    POST   /v1/models/{id}/inpaint      image (PNG), mask (npz), fill?, prompt?, options? -> job
     POST   /v1/models/{id}/colorize     image (PNG), reference? (PNG)           -> job
     POST   /v1/models/{id}/detect_censorship  image (PNG)                       -> job (npz mask)
-    POST   /v1/models/{id}/decensor     image (PNG), mask (npz), white          -> job
+    POST   /v1/models/{id}/decensor     image (PNG), mask (npz), white, options? -> job
     POST   /v1/models/{id}/translate    request (JSON), generation (JSON), image? (PNG) -> job ({texts})
     GET    /v1/files/{sha256}           {received, complete}
     PUT    /v1/files/{sha256}?name&size&offset   the next part of a file    -> {received, complete}
@@ -43,7 +43,11 @@ loaded), so the first page does not wait for weights.
 Like the pipeline, it keeps one model per stage (loading another for a stage unloads the
 first), runs one load or inference at a time (one accelerator lane), and on out-of-memory
 unloads the other stages' models and retries once. A model's id is a hash of its stage,
-provider and settings, so apps that ask for the same model share it. Each provider runs on the
+provider and settings, so apps that ask for the same model share it. Settings that shape each
+call rather than the model (``Provider.request_settings``: a diffusion model's prompt, steps or
+working size) are left out of the hash: a load that differs only in them gets the loaded model
+with its values, and ``options`` (JSON) brings each call the app's, so changing a prompt never
+loads a diffusion model again. Each provider runs on the
 runtime this machine's configuration picks for it (``pipeline.toml``), never ``remote`` or ``cloud``.
 
 A worker on a notebook (``urakatsu worker --tunnel``) opens its own tunnel (``tunnel``) and can
@@ -138,8 +142,10 @@ def local(cls: type[Provider]) -> bool:
     return not cls.runtimes or any(runtime not in OFFLOADED for runtime in cls.runtimes)
 
 
-def model_id(stage: Stage, provider: str, settings: dict[str, Any]) -> str:
-    key = json.dumps([stage.value, provider, settings], sort_keys=True, separators=(",", ":"))
+def model_id(stage: Stage, provider: str, settings: dict[str, Any], per_call: frozenset[str] = frozenset()) -> str:
+    """The id apps share a model by; ``per_call`` settings (``Provider.request_settings``) are not part of it."""
+    loaded = {name: value for name, value in settings.items() if name not in per_call}
+    key = json.dumps([stage.value, provider, loaded], sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
 
@@ -240,9 +246,10 @@ class Worker:
             if stage is Stage.TRANSLATION:
                 raise ValueError(f"{cls.id} is a hosted service: the app calls it itself, not through a worker")
             raise ValueError(f"{cls.id} runs only on Urakatsu Cloud, not on a worker")
-        identifier = model_id(stage, cls.id, request.settings)
+        identifier = model_id(stage, cls.id, request.settings, cls.request_settings)
         existing = self.models.get(identifier)
         if existing is not None and existing.state != "failed":
+            existing.provider.use_request_options(request.settings)  # an app that sends no ``options``
             return existing
         provider = self.provider(cls, request)
         model = Model(identifier, stage, provider)
@@ -418,6 +425,22 @@ class Worker:
         return self.jobs[identifier]
 
 
+def per_call(model: Model, function: Callable[..., Any], options: Optional[str]) -> Callable[..., Any]:
+    """``function``, run with the call's ``options`` (the app's ``Provider.request_options``, JSON)
+    given to the provider first. Jobs run one at a time on the lane, so no other call sees them."""
+    values = json.loads(options) if options else None
+    if not values:
+        return function
+    if not isinstance(values, dict):
+        raise ValueError("options must be a JSON object")
+
+    def run(*args: Any) -> Any:
+        model.provider.use_request_options(values)
+        return function(*args)
+
+    return run
+
+
 def create_app(worker: Worker, token: Optional[str], preload: Optional[list[LoadRequest]] = None) -> FastAPI:
     tasks: set[asyncio.Task] = set()
 
@@ -521,18 +544,18 @@ def create_app(worker: Worker, token: Optional[str], preload: Optional[list[Load
         mask: UploadFile = File(...),
         fill: bool = Form(False),
         prompt: Optional[str] = Form(None),
+        options: Optional[str] = Form(None),
     ):
         model = worker.ready(identifier)
         if model is None:
             return gone(identifier)
+        function = model.provider._fill if fill else model.provider._inpaint
         try:
             pixels, region = wire.decode_image(await image.read()), wire.decode_array(await mask.read())
+            function = per_call(model, function, options)
         except Exception as error:  # noqa: BLE001
             return failed(error, 400)
-        if fill:
-            function, args = model.provider._fill, (pixels, region, prompt or None)
-        else:
-            function, args = model.provider._inpaint, (pixels, region)
+        args = (pixels, region, prompt or None) if fill else (pixels, region)
         return started(worker.submit(model, function, args, lambda result: (wire.encode_image(result), wire.PNG)))
 
     @app.post("/v1/models/{identifier}/colorize")
@@ -559,15 +582,18 @@ def create_app(worker: Worker, token: Optional[str], preload: Optional[list[Load
         return started(worker.submit(model, model.provider._detect_censorship, (page,), lambda mask: (wire.encode_array(mask), wire.NPZ)))
 
     @app.post("/v1/models/{identifier}/decensor")
-    async def decensor(identifier: str, image: UploadFile = File(...), mask: UploadFile = File(...), white: bool = Form(False)):
+    async def decensor(
+        identifier: str, image: UploadFile = File(...), mask: UploadFile = File(...), white: bool = Form(False), options: Optional[str] = Form(None)
+    ):
         model = worker.ready(identifier)
         if model is None:
             return gone(identifier)
         try:
             pixels, region = wire.decode_image(await image.read()), wire.decode_array(await mask.read())
+            function = per_call(model, model.provider._reconstruct, options)
         except Exception as error:  # noqa: BLE001
             return failed(error, 400)
-        return started(worker.submit(model, model.provider._reconstruct, (pixels, region, white), lambda result: (wire.encode_image(result), wire.PNG)))
+        return started(worker.submit(model, function, (pixels, region, white), lambda result: (wire.encode_image(result), wire.PNG)))
 
     @app.post("/v1/models/{identifier}/translate")
     async def translate(identifier: str, request: str = Form(...), generation: str = Form("{}"), image: Optional[UploadFile] = File(None)):

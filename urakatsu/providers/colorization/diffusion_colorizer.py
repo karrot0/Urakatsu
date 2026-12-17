@@ -122,6 +122,8 @@ class DiffusionColorizerProvider(ColorizationProvider, DiffusionRecipeProvider):
     name: ClassVar[str] = "Image editing model"
     description: ClassVar[str] = "Any image model stable-diffusion.cpp can edit with, installed from the Models page, with an optional LoRA."
     Settings: ClassVar[type[ProviderSettings]] = DiffusionColorizerSettings
+    # Colorizing sends no per-call settings: a worker loads the model with all of them.
+    request_settings: ClassVar[frozenset[str]] = frozenset()
 
     @classmethod
     def accepts(cls, facts) -> Optional[str]:

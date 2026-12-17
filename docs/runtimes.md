@@ -7,7 +7,7 @@ Urakatsu always runs the newest release of every runtime it uses.
 | PyTorch | pip: the newest CUDA build the NVIDIA driver supports, AMD's ROCm build, Intel's XPU build, or the CPU build | RF-DETR, manga-ocr, manga-ocr-cpt, Baberu, Hayai, LaMa, AOT |
 | ONNX Runtime | pip: `onnxruntime-gpu[cuda,cudnn]` for NVIDIA (CUDA and cuDNN from the `nvidia-*` wheels, or PyTorch's when its CUDA major matches), `onnxruntime-directml` for any other GPU on Windows | ONNX providers |
 | llama.cpp | the newest official release, run as `llama-server` | PaddleOCR-VL (GGUF), local translation |
-| stable-diffusion.cpp | the newest official release, run as `sd-server` | FLUX.2 Klein, RORem, catalog diffusion models |
+| stable-diffusion.cpp | the newest official release, run as `sd-server` | FLUX.2 and FLUX.3 Klein, Qwen-Image 2.1, Ideogram 4.6 dev, RORem, catalog diffusion models |
 | Bun | the newest official release, installed the first time a source system needs it | Mana sources |
 | Suwayomi Server | the newest official release (it bundles its own Java), installed on first use | Tachiyomi and Mihon sources |
 | Chromium (headless) | an installed Chrome, Edge or Brave, else the newest stable Chrome for Testing, installed the first time a site needs it | the Mana built-in browser |
@@ -61,3 +61,22 @@ Latest is the default, not a requirement. Settings, then Runtimes, lists recent 
 can pin llama.cpp or stable-diffusion.cpp to one of them, or roll back to the kept previous
 install. A pinned runtime is never updated automatically; models it cannot load still appear
 on the Models page, with a warning naming the release that can.
+
+## Diffusion models on workers
+
+A diffusion inpainter set to a worker (the runtime menu; `urakatsu worker`, Colab, Kaggle) runs
+on that worker's stable-diffusion.cpp, with the worker's memory rules:
+
+- A model from the Models page goes with the load request (its registry entry); the worker
+  downloads every component itself (diffusion model, text encoder, projector, VAE), from the
+  repositories and revisions the app recorded. "For workers" adds one without downloading it
+  here. A preload downloads the components of a model it does not load yet.
+- Koharu's edit models (FLUX.3 Klein, Qwen-Image 2.1 Turbo and Uncensored, Ideogram 4.6 dev)
+  and the pinned LoRAs download on the worker. A LoRA picked from this computer is sent to it
+  once, in parts a tunnel accepts.
+- The prompt, steps, guidance, strength and working size travel with each call, and the worker
+  leaves them out of the model's identity: changing them does not load the model there again,
+  and two apps sharing a worker each get their own. Changing the model, its LoRA or its
+  reference setting loads it again.
+- Generative fill goes to the worker with its prompt; whether the model edits from an
+  instruction comes back from the worker, which has read its recipe.

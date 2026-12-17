@@ -51,9 +51,30 @@ installed release (`urakatsu/catalog/recipes.py`):
 - The Diffusion model inpainter (`providers/inpainting/diffusion_recipe.py`) runs whichever one
   is installed. Editing models (recipes with `ref_images`, such as Qwen Image 2.1) get the crop
   as a reference and an instruction to remove the text; the others repaint the masked area.
+- A recipe's fixed schedule (`custom_sigmas`, Qwen Image 2.1 Turbo's 8 steps) is sent while the
+  steps are the recipe's. A LoRA picked in its settings (a few-step LoRA, for instance) goes to
+  `sd-server` with each request. FLUX.3 Klein works on a crop of at most a megapixel, whatever
+  the working size says, as Koharu draws it since koharu-rs/koharu#2046.
 - Video models, and recipes that need an adapter input (ControlNet, IP-Adapter), are not offered.
 - A repo that only holds a text encoder (its GGUF architecture is a language model llama.cpp
   runs) is marked as such and is not installed as an image model.
+
+Koharu's edit models are inpainters of their own (`providers/inpainting/diffusion_presets.py`),
+with the files, revisions and sampler Koharu pins. They download on first use and need nothing
+from the Models page; each edits the crop it gets as a reference, at most a megapixel.
+
+| Inpainter | Files (stable-diffusion.cpp recipe) | Sampler |
+| --- | --- | --- |
+| FLUX.3 Klein | `unsloth/flux-3-image-klein-GGUF` UD-Q4_K_XL, Qwen3-VL 4B Q4_K_M, the FLUX.2 small decoder as VAE (`flux3-klein`) | 16 steps, flow shift 16, `--vae-format flux2` |
+| Qwen-Image 2.1 Turbo | `unsloth/Qwen-Image-2.1-Turbo-GGUF` Q4_K_M, Qwen3-VL 8B Q4_K_M with its vision projector, the 2.1 VAE (`qwen-image-21-turbo`) | Turbo's 8 fixed sigmas |
+| Qwen-Image 2.1 Uncensored | ChatR Labs' `Qwen-Image-2.1-Uncensored-Omni-Quantized` Q4_K_M with their Turbo LoRA, the same encoder and VAE (`qwen-image-21`) | the LoRA's 8 steps (4 with the 4-step LoRA) on 2.1's schedule shifted for the crop, without the terminal stretch |
+| Ideogram 4.6 dev | `leejet/Ideogram-4.6-dev-GGUF` Q4_K_M, Qwen3-VL 8B Q4_K_M, the FLUX.2 autoencoder from Klein 4B (`ideogram4-6`) | 12 Euler steps, logit-normal schedule |
+
+Koharu 0.120 ran Turbo on the Omni weights with the 4-step LoRA; 0.121 split them and moved the
+Omni weights to the 8-step LoRA, as the 4-step one left lettering or drew speech bubbles. The
+4-step LoRA stays a setting of Qwen-Image 2.1 Uncensored. Ideogram 4.6 dev needs a
+stable-diffusion.cpp release with the `ideogram4-6` recipe (master-1221 or later); an older
+pinned release says so instead of loading it.
 
 ## Lettering styles
 
@@ -82,16 +103,6 @@ one each line is in and gives its translation the matching style, as Koharu 0.10
 The rules and the measurements behind them are in `urakatsu/pipeline/lettering.py`, the style
 table in `urakatsu/core/styles.py`.
 
-## Hosted translation
-
-Hosted providers (Claude, OpenAI, DeepL and others) need an API key: set it in Settings, then
-Providers.
-
-## Page storage
-
-Imported and downloaded pages are stored as they arrive (JPEG, PNG or WebP).
-Settings, then Pipeline, then Storage can store PNG pages as lossless WebP instead: about 15%
-smaller, with identical pixels.
 ## Local translation models
 
 Built in, besides the default Gemma 4 12B Instruct (`gemma4-12b-it`), and downloaded on first
@@ -107,3 +118,14 @@ Local models apply no repeat penalty unless Settings sets one, because it falls 
 that opens each text of the JSON answer and leaves texts blank. A page whose answer still
 leaves a text blank is asked once more (a local model at a higher temperature, since it would
 answer the same way otherwise).
+
+## Hosted translation
+
+Hosted providers (Claude, OpenAI, DeepL and others) need an API key: set it in Settings, then
+Providers.
+
+## Page storage
+
+Imported and downloaded pages are stored as they arrive (JPEG, PNG or WebP).
+Settings, then Pipeline, then Storage can store PNG pages as lossless WebP instead: about 15%
+smaller, with identical pixels.

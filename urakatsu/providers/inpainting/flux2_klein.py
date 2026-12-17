@@ -213,6 +213,7 @@ class Flux2KleinProvider(DiffusionRecipeProvider):
     instructed: ClassVar[bool] = True  # edits the crop it gets as a reference image
     crop_edits: ClassVar[bool] = True
     Settings: ClassVar[type[ProviderSettings]] = Flux2KleinSettings
+    request_settings: ClassVar[frozenset[str]] = frozenset({"prompt", "steps", "cfg_scale"})
 
     weight_roles = {"diffusion": ("diffusion_model", "llm", "vae")}
 

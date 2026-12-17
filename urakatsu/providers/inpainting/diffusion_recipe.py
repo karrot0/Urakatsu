@@ -9,7 +9,16 @@
 
 Each crop is scaled to about the requested megapixels (diffusion models work at their
 training size, not at the size of a speech balloon), generated, scaled back by the stage,
-and blended so pixels outside the mask stay exactly as they were.
+and blended so pixels outside the mask stay exactly as they were. FLUX.3 Klein never works
+above a megapixel (``MEGAPIXEL_LIMITS``), as Koharu draws it since koharu-rs/koharu#2046: past
+that it took a 6 GB GPU minutes a step.
+
+A recipe's fixed schedule (``custom_sigmas``, Qwen Image 2.1 Turbo's 8 steps) is sent with its
+step count. A LoRA picked in the settings goes to ``sd-server`` per request (``lora``), its folder
+on the command line; on a worker the client sends the file first (``remote_files``).
+
+On a worker the prompt, steps, guidance, strength and working size travel with each call
+(``request_settings``), so changing them does not load the model there again.
 """
 
 from __future__ import annotations
@@ -21,7 +30,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Any, ClassVar, Optional
+from typing import Any, Callable, ClassVar, Optional
 
 import numpy as np
 from PIL import Image
@@ -51,6 +60,11 @@ VRAM_MARGIN = 1.0
 EDIT_PROMPT = "Remove all the text and lettering. Fill those areas with the background and artwork around them, matching its style."
 FILL_PROMPT = "clean manga artwork, seamless background, empty speech bubble, no text"
 FILL_NEGATIVE = "text, letters, words, writing, watermark, signature"
+# The most megapixels a crop is drawn at, by recipe: FLUX.3 Klein's windows, as Koharu's
+# ``Flux3Klein`` inference caps them (koharu-rs/koharu#2046, ``max_reference_pixels``).
+MEGAPIXEL_LIMITS: dict[str, float] = {"flux3-klein": 1.0, "flux3-klein-base": 1.0}
+# A schedule for a step count at a working size: (width, height, steps) -> steps + 1 sigmas.
+Schedule = Callable[[int, int, int], list[float]]
 
 
 def offload_to_cpu(sizes: list[int], gpu_free: int, ram_available: int) -> bool:
@@ -72,8 +86,10 @@ class DiffusionRecipeSettings(ProviderSettings):
     steps: Optional[int] = Field(default=None, description="Sampling steps; empty uses the model's recipe.")
     cfg_scale: Optional[float] = Field(default=None, description="Guidance scale; empty uses the model's recipe.")
     strength: Optional[float] = Field(default=None, description="How much of the masked area is regenerated (0 to 1); empty uses the recipe, else 1.")
-    megapixels: float = Field(default=1.0, description="Working size of each crop, in megapixels.")
+    megapixels: float = Field(default=1.0, gt=0, description="Working size of each crop, in megapixels (FLUX.3 Klein: at most 1).")
     reference: bool = Field(default=True, description="Give editing models the crop as a reference image.")
+    lora: Optional[str] = Field(default=None, description="Pick one from the models folder's loras directory or type a path to a .safetensors file, such as a model's few-step LoRA.")
+    lora_strength: float = Field(default=1.0, ge=0.0, le=2.0, description="How strongly the LoRA applies; 0 runs without one")
 
 
 @functools.lru_cache(maxsize=4)
@@ -107,27 +123,38 @@ def flag_for(slot: str, flags: dict[str, str]) -> str:
     raise ProviderUnavailable(f"this stable-diffusion.cpp release has no option for the {slot} component; update it in Settings, Runtimes")
 
 
-def working_size(width: int, height: int, megapixels: float) -> tuple[int, int]:
-    """The crop's size scaled to about ``megapixels``, on the model grid."""
+def working_size(width: int, height: int, megapixels: float, limit: Optional[float] = None) -> tuple[int, int]:
+    """The crop's size scaled to about ``megapixels``, on the model grid; with ``limit``, never
+    more than that many megapixels (the grid rounds down instead)."""
+    if limit is not None:
+        megapixels = min(megapixels, limit)
     scale = math.sqrt(megapixels * 1_000_000 / max(width * height, 1))
     scale = min(scale, MAX_UPSCALE)
-    return (max(GRID, round(width * scale / GRID) * GRID), max(GRID, round(height * scale / GRID) * GRID))
+    size = (max(GRID, round(width * scale / GRID) * GRID), max(GRID, round(height * scale / GRID) * GRID))
+    if limit is not None and size[0] * size[1] > limit * 1_000_000:
+        size = (max(GRID, math.floor(width * scale / GRID) * GRID), max(GRID, math.floor(height * scale / GRID) * GRID))
+    return size
 
 
-def sample_params(defaults: dict[str, Any], settings: DiffusionRecipeSettings) -> dict[str, Any]:
-    """``sd-server``'s ``sample_params`` from the recipe defaults and the user's overrides."""
+def sample_params(defaults: dict[str, Any], settings: ProviderSettings) -> dict[str, Any]:
+    """``sd-server``'s ``sample_params`` from the recipe defaults and the user's overrides. A
+    recipe's fixed schedule (``custom_sigmas``) goes along while the steps are its own."""
     params: dict[str, Any] = {}
     guidance: dict[str, Any] = {}
     if defaults.get("sampling_method"):
         params["sample_method"] = defaults["sampling_method"]
     if defaults.get("scheduler"):
         params["scheduler"] = defaults["scheduler"]
-    steps = settings.steps or defaults.get("steps")
+    sigmas = defaults.get("custom_sigmas") or []
+    steps = getattr(settings, "steps", None) or defaults.get("steps") or (len(sigmas) - 1 if sigmas else None)
     if steps:
         params["sample_steps"] = int(steps)
+    if len(sigmas) > 1 and int(steps or 0) == len(sigmas) - 1:
+        params["custom_sigmas"] = [float(sigma) for sigma in sigmas]
     if defaults.get("flow_shift") is not None:
         params["flow_shift"] = float(defaults["flow_shift"])
-    cfg = settings.cfg_scale if settings.cfg_scale is not None else defaults.get("cfg_scale")
+    cfg_scale = getattr(settings, "cfg_scale", None)
+    cfg = cfg_scale if cfg_scale is not None else defaults.get("cfg_scale")
     if cfg is not None:
         guidance["txt_cfg"] = float(cfg)
     if defaults.get("img_cfg_scale") is not None:
@@ -140,18 +167,40 @@ def sample_params(defaults: dict[str, Any], settings: DiffusionRecipeSettings) -
 
 
 class RecipeProcessor:
-    def __init__(self, server: SdServer, edits: bool, defaults: dict[str, Any], settings: DiffusionRecipeSettings):
+    """Requests for ``sd-server``. ``settings`` is ``DiffusionRecipeSettings`` or a narrower set
+    (a preset's): what it lacks follows the recipe. ``loras`` are ``sd-server``'s per-request
+    ``lora`` entries; ``schedule``, when given, makes each request's sigmas for its size."""
+
+    def __init__(
+        self,
+        server: SdServer,
+        edits: bool,
+        defaults: dict[str, Any],
+        settings: ProviderSettings,
+        loras: Optional[list[dict[str, Any]]] = None,
+        megapixel_limit: Optional[float] = None,
+        schedule: Optional[Schedule] = None,
+    ):
         self.server = server
-        self.edits = edits and settings.reference
+        self.edits = edits and getattr(settings, "reference", True)
         self.defaults = defaults
         self.settings = settings
+        self.loras = loras or []
+        self.megapixel_limit = megapixel_limit
+        self.schedule = schedule
 
     def request(self, init_image: Image.Image, mask: Image.Image, prompt: Optional[str] = None) -> dict[str, Any]:
         settings = self.settings
-        prompt = prompt or settings.prompt or (EDIT_PROMPT if self.edits else FILL_PROMPT)
-        cfg = settings.cfg_scale if settings.cfg_scale is not None else self.defaults.get("cfg_scale", 1)
-        negative = settings.negative_prompt if settings.negative_prompt is not None else ("" if self.edits or float(cfg) <= 1 else FILL_NEGATIVE)
-        strength = settings.strength if settings.strength is not None else self.defaults.get("strength", 1.0)
+        prompt = prompt or getattr(settings, "prompt", None) or (EDIT_PROMPT if self.edits else FILL_PROMPT)
+        cfg_scale, negative_prompt, strength = (getattr(settings, name, None) for name in ("cfg_scale", "negative_prompt", "strength"))
+        cfg = cfg_scale if cfg_scale is not None else self.defaults.get("cfg_scale", 1)
+        negative = negative_prompt if negative_prompt is not None else ("" if self.edits or float(cfg) <= 1 else FILL_NEGATIVE)
+        strength = strength if strength is not None else self.defaults.get("strength", 1.0)
+        params = sample_params(self.defaults, settings)
+        if self.schedule is not None:
+            steps = int(params.get("sample_steps") or 0)
+            if steps:
+                params["custom_sigmas"] = [float(sigma) for sigma in self.schedule(init_image.width, init_image.height, steps)]
         body: dict[str, Any] = {
             "prompt": prompt,
             "width": init_image.width,
@@ -161,13 +210,15 @@ class RecipeProcessor:
             "batch_count": 1,
             "init_image": image_b64(init_image),
             "mask_image": image_b64(mask),
-            "sample_params": sample_params(self.defaults, settings),
+            "sample_params": params,
             "output_format": "png",
         }
         if negative:
             body["negative_prompt"] = negative
         if self.edits:
             body["ref_images"] = [image_b64(init_image)]
+        if self.loras:
+            body["lora"] = self.loras
         return body
 
     def inference(self, image: Image.Image, mask: np.ndarray, prompt: Optional[str] = None) -> Image.Image:
@@ -175,7 +226,7 @@ class RecipeProcessor:
             raise ValueError(f"image/mask dimensions differ: image={image.size}, mask={mask.shape[1]}x{mask.shape[0]}")
         if not (mask >= 128).any():
             return image
-        width, height = working_size(image.width, image.height, self.settings.megapixels)
+        width, height = working_size(image.width, image.height, getattr(self.settings, "megapixels", 1.0), self.megapixel_limit)
         init_image = resize_pil(image.convert("RGB"), width, height, LANCZOS3)
         soft_mask = np.asarray(resize_pil(Image.fromarray(mask.astype(np.uint8), "L"), width, height, LANCZOS3))
         native_mask = Image.fromarray(np.where(soft_mask < 128, 0, 255).astype(np.uint8), "L")
@@ -215,6 +266,10 @@ class DiffusionRecipeProvider(InpaintingProvider):
     runtimes: ClassVar[tuple[str, ...]] = ("diffusion",)
     prompted: ClassVar[bool] = True  # instructed per model: the installed model's recipe ``edits``
     Settings: ClassVar[type[ProviderSettings]] = DiffusionRecipeSettings
+    # What a worker takes with each call rather than loading the model with (``Provider.request_settings``).
+    request_settings: ClassVar[frozenset[str]] = frozenset({"prompt", "negative_prompt", "steps", "cfg_scale", "strength", "megapixels"})
+    # The most megapixels a crop is drawn at, whatever the settings say (``MEGAPIXEL_LIMITS`` by recipe).
+    max_megapixels: ClassVar[Optional[float]] = None
 
     @classmethod
     def accepts(cls, facts) -> Optional[str]:
@@ -226,6 +281,46 @@ class DiffusionRecipeProvider(InpaintingProvider):
     def __init__(self, settings=None, runtimes=None, runtime=None):
         super().__init__(settings, runtimes, runtime)
         self._processor: RecipeProcessor | None = None
+        self._loaded_recipe: Optional[Recipe] = None
+
+    # -- LoRA, working size, worker ------------------------------------------------------------------
+
+    def _loras(self) -> list[tuple[Path, float]]:
+        """LoRA files and strengths every request runs with: the one ``DiffusionRecipeSettings``
+        names. Providers with LoRA settings of their own (censor bars, colorization) pass theirs
+        to ``sd-server`` themselves."""
+        settings = self.settings
+        if not isinstance(settings, DiffusionRecipeSettings) or not settings.lora or not settings.lora_strength:
+            return []
+        path = Path(settings.lora).expanduser()
+        if not path.is_file():
+            raise ProviderUnavailable(f"{self.name}: the LoRA {path} was not found")
+        return [(path, float(settings.lora_strength))]
+
+    def remote_files(self) -> dict[str, Path]:
+        """A LoRA picked on this machine goes to the worker (``client.RemoteModel._send_files``)."""
+        loras = self._loras()
+        return {"lora": loras[0][0]} if loras else {}
+
+    def _megapixel_limit(self, recipe: Optional[Recipe]) -> Optional[float]:
+        if self.max_megapixels is not None:
+            return self.max_megapixels
+        return MEGAPIXEL_LIMITS.get(recipe.id) if recipe is not None else None
+
+    def _schedule(self) -> Optional[Schedule]:
+        """Sigmas per request, for a model whose schedule depends on the working size."""
+        return None
+
+    def resolve_weights(self, progress=None) -> list[Path]:
+        """Every component (and LoRA) of the model the settings pick: a worker downloads them
+        ahead of use (``worker.fetch``, a preload of a model that is not loaded yet)."""
+        _, _, components = self._components()
+        return [self.resolve(source, progress) for _, source in components] + [path for path, _ in self._loras()]
+
+    def _settings_changed(self) -> None:
+        """New per-call settings on a worker: the loaded server keeps running, the requests change."""
+        if self._processor is not None:
+            self._processor = self._processor_for(self._processor.server, self._loaded_recipe)
 
     def _installed(self):
         """The installed model chosen in settings."""
@@ -267,10 +362,18 @@ class DiffusionRecipeProvider(InpaintingProvider):
 
     def _server_args(self, device) -> list[str]:
         """Flags beyond the components, placement and memory mapping."""
-        return ["--flash-attn", "on" if device.backend is Backend.CUDA else "off"]
+        args = ["--flash-attn", "on" if device.backend is Backend.CUDA else "off"]
+        folders = {str(path.parent) for path, _ in self._loras()}
+        if len(folders) > 1:
+            raise ProviderUnavailable(f"{self.name}: sd-server reads LoRAs from one folder; put them together")
+        return [*args, "--lora-model-dir", folders.pop()] if folders else args
+
+    def _sampler_defaults(self, recipe: Recipe) -> dict[str, Any]:
+        return dict(recipe.defaults)
 
     def _processor_for(self, server: SdServer, recipe: Recipe):
-        return RecipeProcessor(server, recipe.edits, dict(recipe.defaults), self.settings)
+        loras = [{"path": path.name, "multiplier": strength} for path, strength in self._loras()]
+        return RecipeProcessor(server, recipe.edits, self._sampler_defaults(recipe), self.settings, loras, self._megapixel_limit(recipe), self._schedule())
 
     def _load(self) -> None:
         name, recipe_id, components = self._components()
@@ -309,6 +412,7 @@ class DiffusionRecipeProvider(InpaintingProvider):
             args.append("--mmap")
         _release_torch_cache()
         server = runtime.launch(re.sub(r"[^A-Za-z0-9_.-]+", "-", name)[:60], args)
+        self._loaded_recipe = recipe
         self._processor = self._processor_for(server, recipe)
         # An editing model with the crop as its reference follows instructions over the whole crop.
         self.instructed = self.crop_edits = self._processor.edits

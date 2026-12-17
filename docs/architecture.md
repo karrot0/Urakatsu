@@ -15,8 +15,9 @@ urakatsu/
 │   ├── detection/   koharu-layout-rfdetr-seg-2xl (Torch)
 │   ├── ocr/         paddleocr-vl-1.6 (llama.cpp or Torch), manga-ocr, manga-ocr-cpt,
 │   │                baberu-ocr, hayai-ocr, charspot-ocr (ONNX)
-│   ├── inpainting/  lama, aot (Torch); flux2-klein, rorem-mixed, any catalog diffusion model
-│   │                (stable-diffusion.cpp)
+│   ├── inpainting/  lama, aot (Torch); flux2-klein, flux3-klein, qwen-image-turbo,
+│   │                qwen-image-uncensored, ideogram-4.6, rorem-mixed, any catalog diffusion
+│   │                model (stable-diffusion.cpp)
 │   ├── lettering/   yuzumarker-font-detection (Torch): reads the kind of face a line is lettered in
 │   └── translation/ local GGUF models (llama.cpp) and hosted APIs (Claude, OpenAI, DeepL, ...)
 ├── scene/       scene model: entities, components, relations, undo

@@ -38,6 +38,7 @@ BUILTIN_MODULES = (
     "urakatsu.providers.inpainting.lama",
     "urakatsu.providers.inpainting.aot_inpainting",
     "urakatsu.providers.inpainting.flux2_klein",
+    "urakatsu.providers.inpainting.diffusion_presets",
     "urakatsu.providers.inpainting.rorem_mixed",
     "urakatsu.providers.inpainting.diffusion_recipe",
     "urakatsu.providers.inpainting.nano_banana",
