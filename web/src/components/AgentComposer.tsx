@@ -2,6 +2,8 @@
 // a searchable model picker, what the agent may do (access), and one send / stop button.
 
 import { ArrowUp, Check, ChevronDown, Cloud, Cpu, Eye, FileImage, ImagePlus, PenLine, Search, ShieldCheck, Sparkles, Square, SquareTerminal, X, type LucideIcon } from "lucide-react";
+import antigravityIcon from "../assets/agents/antigravity.png";
+import claudeIcon from "../assets/agents/claude.svg";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
 
 import { cn } from "cn";
@@ -393,7 +395,24 @@ function AccessPicker({ value, onChange, disabled }: { value: AgentAccess; onCha
 
 const SOURCE_ORDER: Record<AgentModel["source"], number> = { chatgpt: 0, subscription: 1, local: 2, provider: 3 };
 
-function SourceIcon({ source, className }: { source: AgentModel["source"]; className?: string }) {
+// Vendor logos for providers that have one; the rest show their source's icon.
+const BRAND_ICONS: Record<string, { src: string; label: string }> = {
+  "claude-code": { src: claudeIcon, label: "Claude" },
+  claude: { src: claudeIcon, label: "Claude" },
+  antigravity: { src: antigravityIcon, label: "Antigravity" },
+};
+
+function SourceIcon({ source, provider, className }: { source: AgentModel["source"]; provider?: string; className?: string }) {
+  if (provider === "opencode") {
+    // OpenCode's mark (simple-icons), single-colour so it follows the theme's text colour.
+    return (
+      <svg viewBox="0 0 24 24" width={12} height={12} role="img" aria-label="OpenCode" className={cn("flex-none fill-current", className)}>
+        <path d="M22 24H2V0h20zM17 4.8H7v14.4h10z" />
+      </svg>
+    );
+  }
+  const brand = provider ? BRAND_ICONS[provider] : undefined;
+  if (brand) return <img src={brand.src} alt={brand.label} width={12} height={12} className="size-3 flex-none object-contain" draggable={false} />;
   const Icon = source === "chatgpt" ? Sparkles : source === "subscription" ? SquareTerminal : source === "local" ? Cpu : Cloud;
   return <Icon size={12} className={cn("flex-none", className)} />;
 }
@@ -472,7 +491,7 @@ function ModelPicker({ models, value, onChange, disabled }: { models: AgentModel
           disabled={disabled || loading || !models?.length}
           className="inline-flex h-7 max-w-[70%] min-w-0 cursor-pointer items-center gap-1 rounded-control px-1.5 text-xs text-fg-2 transition-colors duration-[20ms] ease-in hover:bg-hover hover:text-fg focus-visible:shadow-focus focus-visible:outline-none disabled:cursor-default disabled:hover:bg-transparent data-[popup-open]:bg-hover data-[popup-open]:text-fg"
         >
-          {selected && <SourceIcon source={selected.source} className="text-icon-2" />}
+          {selected && <SourceIcon source={selected.source} provider={selected.provider} className="text-icon-2" />}
           <span className="truncate">{selected?.name ?? (loading ? "Loading models" : "No models")}</span>
           <ChevronDown size={12} className="flex-none text-icon-2" />
         </button>
@@ -513,7 +532,7 @@ function ModelPicker({ models, value, onChange, disabled }: { models: AgentModel
               onMouseMove={() => row.index !== active && setActive(row.index)}
               onClick={() => choose(row.model)}
             >
-              <SourceIcon source={row.model.source} className="text-icon-2" />
+              <SourceIcon source={row.model.source} provider={row.model.provider} className="text-icon-2" />
               <span className="flex min-w-0 flex-1 flex-col">
                 <span className="truncate">{row.model.name}</span>
                 {row.model.name.toLowerCase() !== row.model.model.toLowerCase() && <span className="truncate text-[11px] text-fg-3">{row.model.model}</span>}
