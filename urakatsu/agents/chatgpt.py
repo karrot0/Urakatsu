@@ -295,6 +295,7 @@ class ChatGptAuth:
                 model=e["slug"],
                 name=e.get("display_name") or e["slug"],
                 source="chatgpt",
+                vision=_has_vision(e),
             )
             for e in shown
         ]
@@ -416,14 +417,33 @@ def _cancel_previous(port: int) -> None:
 # -- inference ----------------------------------------------------------------------------------
 
 
-def wire_input(system: str, messages: list[Message], tools: list[ToolSpec], lite: bool) -> list[dict[str, Any]]:
+_OMITTED_IMAGE_NOTE = "[Attached image omitted: the selected model does not support vision.]"
+
+
+def _has_vision(info: dict[str, Any]) -> bool:
+    modalities = info.get("input_modalities")
+    if isinstance(modalities, list):
+        return "image" in modalities
+    return True
+
+
+def wire_input(system: str, messages: list[Message], tools: list[ToolSpec], lite: bool, vision: bool = True) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     if lite and tools:
         items.append({"type": "additional_tools", "role": "developer", "tools": [_namespace(tools)]})
     items.append({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": system}]})
     for message in messages:
         if message.role == "user":
-            items.append({"type": "message", "role": "user", "content": [{"type": "input_text", "text": message.content}]})
+            content: list[dict[str, Any]] = []
+            if message.content:
+                content.append({"type": "input_text", "text": message.content})
+            if vision:
+                for img in message.images:
+                    if img.data_url:
+                        content.append({"type": "input_image", "image_url": img.data_url})
+            elif message.images:
+                content.append({"type": "input_text", "text": _OMITTED_IMAGE_NOTE})
+            items.append({"type": "message", "role": "user", "content": content or [{"type": "input_text", "text": ""}]})
         elif message.role == "assistant":
             if message.content:
                 items.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": message.content}]})
@@ -433,7 +453,14 @@ def wire_input(system: str, messages: list[Message], tools: list[ToolSpec], lite
                     item["namespace"] = NAMESPACE
                 items.append(item)
         else:
-            items.append({"type": "function_call_output", "call_id": message.tool_call_id, "output": message.content})
+            tool_images = [img for img in message.images if img.data_url] if vision else []
+            if tool_images:
+                output: Any = [{"type": "input_text", "text": message.content}]
+                for img in tool_images:
+                    output.append({"type": "input_image", "image_url": img.data_url})
+            else:
+                output = message.content
+            items.append({"type": "function_call_output", "call_id": message.tool_call_id, "output": output})
     return items
 
 
@@ -452,6 +479,7 @@ class ChatGptBackend(ChatBackend):
         self.model = model
         self.info = info or {}
         self.lite = bool(self.info.get("use_responses_lite"))
+        self.vision = _has_vision(self.info)
         self.ref = f"chatgpt:{model}"
         # Codex budgets a share of the window (``effective_context_window_percent``) and so do we.
         window = self.info.get("context_window")
@@ -472,7 +500,7 @@ class ChatGptBackend(ChatBackend):
         body: dict[str, Any] = {
             "model": self.model,
             "stream": True,
-            "input": wire_input(system, messages, tools, self.lite),
+            "input": wire_input(system, messages, tools, self.lite, vision=self.vision),
             "tool_choice": "auto",
             "parallel_tool_calls": False,
             "reasoning": self.reasoning(),

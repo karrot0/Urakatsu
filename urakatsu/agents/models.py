@@ -70,6 +70,9 @@ CHAT_PROVIDERS: dict[str, tuple[str, bool]] = {
     "openai-compatible": (openai_compatible.ENV_KEY, False),
 }
 
+# Providers whose chat API does not accept image inputs.
+_TEXT_ONLY_PROVIDERS = frozenset({"deepseek", "minimax"})
+
 
 class AgentModel(BaseModel):
     id: str  # provider:model
@@ -78,6 +81,7 @@ class AgentModel(BaseModel):
     model: str
     name: str
     source: str  # chatgpt | provider | local
+    vision: bool = False
 
 
 def split_ref(ref: str) -> tuple[str, str]:
@@ -100,7 +104,11 @@ class ModelDirectory:
         listing = self._listing
         if refresh or listing is None:
             return await self._refresh(), False
-        stale = time.time() - listing["at"] > LISTING_TTL or listing["key"] != self._key()
+        stale = (
+            time.time() - listing["at"] > LISTING_TTL
+            or listing["key"] != self._key()
+            or any("vision" not in m for m in listing["models"])
+        )
         return [AgentModel(**m) for m in listing["models"] if self.configured(m["provider"])], stale
 
     def configured(self, provider: str) -> bool:
@@ -148,6 +156,7 @@ class ModelDirectory:
                         model=model["model"],
                         name=model["name"],
                         source="provider",
+                        vision=bool(model.get("vision", False)),
                     )
                 )
         local = self.local_model()
@@ -190,7 +199,16 @@ class ModelDirectory:
             model=selection.model,
             name=descriptor.name,
             source="local",
+            vision=descriptor.projector is not None,
         )
+
+    def _vision_for(self, provider: str, model: str) -> bool:
+        """Whether ``provider:model`` accepts images, from the last listing or the provider's default."""
+        if self._listing is not None:
+            for entry in self._listing.get("models") or ():
+                if entry.get("provider") == provider and entry.get("model") == model and "vision" in entry:
+                    return bool(entry["vision"])
+        return provider not in _TEXT_ONLY_PROVIDERS
 
     async def backend(self, ref: str) -> ChatBackend:
         provider, model = split_ref(ref)
@@ -207,8 +225,9 @@ class ModelDirectory:
             raise ValueError(f"{provider} has no API key; add one under Settings, Providers")
         # Same rotation turn as translation: the next ready key.
         key = key_ring(provider).order(keys)[0] if keys else None
+        vision = self._vision_for(provider, model)
         if provider == "claude":
-            return AnthropicBackend(model, key or "", ref)
+            return AnthropicBackend(model, key or "", ref, vision=vision)
         url = {
             "openai": OPENAI_URL,
             "openrouter": OPENROUTER_URL,
@@ -222,7 +241,7 @@ class ModelDirectory:
         elif provider == "openai-compatible":
             url = openai_compatible.endpoint(settings.get("base_url"), "chat/completions")
         assert url is not None
-        return OpenAiChatBackend(provider, url, model, key, ref)
+        return OpenAiChatBackend(provider, url, model, key, ref, vision=vision)
 
     async def _local(self, model: str, ref: str) -> ChatBackend:
         selection = self.workspace.config.translation.model
@@ -234,9 +253,14 @@ class ModelDirectory:
         server = getattr(provider, "_server", None)
         if server is None:
             raise AgentError("the local model did not start")
-        from urakatsu.providers.translation.local import N_CTX
+        from urakatsu.providers.translation.local import N_CTX, descriptor_for
 
-        backend = OpenAiChatBackend("local", f"{server.process.base_url}/v1/chat/completions", model, None, ref)
+        vision = False
+        try:
+            vision = descriptor_for(model).projector is not None
+        except ValueError:
+            pass
+        backend = OpenAiChatBackend("local", f"{server.process.base_url}/v1/chat/completions", model, None, ref, vision=vision)
         backend.context_window = N_CTX
         backend.keep_loaded = self.workspace.pipeline.in_use
         return backend

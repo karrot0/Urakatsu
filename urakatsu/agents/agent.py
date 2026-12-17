@@ -107,11 +107,25 @@ class Assistant(Agent):
             "The project's knowledge base (get_knowledge, save_knowledge) is what the translator sees of the series: "
             "asked to build a glossary, read the chapters' text and save names, terms and facts there.",
             (
-                "Sound effects and other stylized lettering are redrawn in the art with edit_image, not typeset. You "
-                "cannot see the page, so take the region from text block frames (get_page) or ask the user where it is."
+                "You can see images: call view_page to inspect the open page (or another page, or a cropped region) "
+                "as currently rendered with typeset text ('rendered'), as the original scan ('source'), or as cleaned "
+                "art without text ('cleaned'). Use it whenever you need to check typesetting fit, spot missed bubbles "
+                "or leftover ink, read undetected lettering or sound effects, see visual context, or check your edits. "
+                "You can also see images the user pastes or attaches in chat."
+                if context.vision
+                else "The currently selected chat model cannot see images, so view_page is unavailable; if a task "
+                "needs visual inspection, tell the user they can switch to a vision-capable model in the model picker."
+            ),
+            (
+                "Sound effects and other stylized lettering are redrawn in the art with edit_image, not typeset. "
+                + (
+                    "Take the region from text block frames (get_page) or look at the page with view_page to find where it is."
+                    if context.vision
+                    else "Since this model cannot see the page, take the region from text block frames (get_page) or ask the user where it is."
+                )
                 if context.image_editor is not None
                 else "Sound effects and other stylized lettering need an image model, and none is available: tell the "
-                "user to sign in with ChatGPT, or to allow image generation on their Urakatsu Cloud key."
+                "user to sign in with ChatGPT, sign in with Antigravity, or allow image generation on their Urakatsu Cloud key."
             ),
             _fill_note(context),
             "Before long or broad operations (running the whole project, deleting blocks, changing settings, "
@@ -134,4 +148,9 @@ class Assistant(Agent):
             f"Translation settings: provider {translation.model.provider}, model {translation.model.model or 'default'}, "
             f"target language {translation.target_language}."
         )
+        if context.bot_name:
+            bot_line = f"You are operating as the automated translation bot '{context.bot_name}' in its Home Chat."
+            if context.bot_instructions and context.bot_instructions.strip():
+                bot_line += f"\nBot instructions:\n{context.bot_instructions.strip()}"
+            lines.append(bot_line)
         return "\n\n".join(lines)

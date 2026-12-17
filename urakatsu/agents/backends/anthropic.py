@@ -3,32 +3,56 @@
 from __future__ import annotations
 
 import json
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Optional
 
 from urakatsu.providers.translation.remote.claude import API_VERSION, URL
 
-from ..messages import BackendEvent, Message, ReasoningDelta, TextDelta, ToolCallRequest, ToolSpec
+from ..messages import BackendEvent, Message, MessageImage, ReasoningDelta, TextDelta, ToolCallRequest, ToolSpec
 from .base import AgentError, ChatBackend, overflowed, sse_events
 
 MAX_TOKENS = 16_000
 # Error event types (sent mid-stream, after a 200) that may pass if the step is sent again.
 TRANSIENT_ERRORS = ("overloaded_error", "api_error", "rate_limit_error", "timeout_error")
+_OMITTED_IMAGE_NOTE = "[Attached image omitted: the selected model does not support vision.]"
 
 
-def wire_messages(messages: list[Message]) -> list[dict[str, Any]]:
+def _image_block(image: MessageImage) -> Optional[dict[str, Any]]:
+    if not image.data_url or "," not in image.data_url:
+        return None
+    header, data = image.data_url.split(",", 1)
+    media_type = image.media_type or "image/jpeg"
+    if header.startswith("data:") and ";" in header:
+        media_type = header[5:].split(";", 1)[0] or media_type
+    return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}
+
+
+def wire_messages(messages: list[Message], vision: bool = True) -> list[dict[str, Any]]:
     """Tool results ride in a user turn; consecutive results share one."""
     wire: list[dict[str, Any]] = []
     for message in messages:
         if message.role == "user":
-            wire.append({"role": "user", "content": [{"type": "text", "text": message.content}]})
-        elif message.role == "assistant":
             blocks: list[dict[str, Any]] = []
+            if message.content:
+                blocks.append({"type": "text", "text": message.content})
+            if vision:
+                for img in message.images:
+                    block = _image_block(img)
+                    if block is not None:
+                        blocks.append(block)
+            elif message.images:
+                blocks.append({"type": "text", "text": _OMITTED_IMAGE_NOTE})
+            wire.append({"role": "user", "content": blocks or [{"type": "text", "text": ""}]})
+        elif message.role == "assistant":
+            blocks = []
             if message.content:
                 blocks.append({"type": "text", "text": message.content})
             blocks += [{"type": "tool_use", "id": c.id, "name": c.name, "input": c.arguments} for c in message.tool_calls]
             wire.append({"role": "assistant", "content": blocks or [{"type": "text", "text": "…"}]})
         else:
-            result = {"type": "tool_result", "tool_use_id": message.tool_call_id, "content": message.content}
+            tool_blocks = [_image_block(img) for img in message.images] if vision else []
+            image_blocks = [b for b in tool_blocks if b is not None]
+            content: Any = [{"type": "text", "text": message.content}, *image_blocks] if image_blocks else message.content
+            result = {"type": "tool_result", "tool_use_id": message.tool_call_id, "content": content}
             if wire and wire[-1]["role"] == "user" and wire[-1]["content"] and wire[-1]["content"][-1].get("type") == "tool_result":
                 wire[-1]["content"].append(result)
             else:
@@ -37,17 +61,18 @@ def wire_messages(messages: list[Message]) -> list[dict[str, Any]]:
 
 
 class AnthropicBackend(ChatBackend):
-    def __init__(self, model: str, api_key: str, ref: str = ""):
+    def __init__(self, model: str, api_key: str, ref: str = "", vision: bool = False):
         self.model = model
         self.api_key = api_key
         self.ref = ref or f"claude:{model}"
+        self.vision = vision
 
     async def stream(self, system: str, messages: list[Message], tools: list[ToolSpec]) -> AsyncIterator[BackendEvent]:
         body: dict[str, Any] = {
             "model": self.model,
             "max_tokens": MAX_TOKENS,
             "system": system,
-            "messages": wire_messages(messages),
+            "messages": wire_messages(messages, vision=self.vision),
             "stream": True,
         }
         if tools:

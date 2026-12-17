@@ -108,7 +108,7 @@ const Editor = memo(function Editor({ projectId }: { projectId: string }) {
         </main>
       </ResizablePanel>
       <ResizableHandle aria-label="Resize inspector" />
-      <ResizablePanel id="inspector" panelRef={inspector} defaultSize={`${widths.current.inspector}px`} minSize="280px" maxSize="560px" groupResizeBehavior="preserve-pixel-size" {...panel}>
+      <ResizablePanel id="inspector" panelRef={inspector} defaultSize={`${widths.current.inspector}px`} minSize="280px" maxSize="960px" groupResizeBehavior="preserve-pixel-size" {...panel}>
         <RightPanel />
       </ResizablePanel>
     </ResizablePanelGroup>

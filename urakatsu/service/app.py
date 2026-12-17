@@ -153,6 +153,7 @@ async def serve(
 
         updater.start()  # checks GitHub for a newer release now and every hour
     app = build_app(workspace, servicer, ui_dir, serve_ui, cors_origins)
+    app.state.agents.bots.start()  # background scheduler for translation bots
 
     grpc_server = None
     if grpc_port:

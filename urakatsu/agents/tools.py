@@ -20,9 +20,11 @@ import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from .messages import ToolSpec
+from .messages import MessageImage, ToolSpec
 
 if TYPE_CHECKING:  # pragma: no cover
+    from PIL import Image
+
     from urakatsu.service.workspace import Workspace
 
     from .image_edit import ImageEditor
@@ -32,6 +34,14 @@ RESULT_LIMIT = 60_000
 
 ACCESS = ("read", "edit", "full")
 DEFAULT_ACCESS = "full"
+
+
+@dataclass
+class ToolResult:
+    """A tool return value that carries images alongside its JSON data."""
+
+    data: Any
+    images: list[MessageImage] = field(default_factory=list)
 
 
 def access_rank(level: str) -> int:
@@ -50,6 +60,10 @@ class ToolContext:
     changed: set[str] = field(default_factory=set)
     image_editor: Optional["ImageEditor"] = None
     access: str = DEFAULT_ACCESS
+    vision: bool = False
+    save_image: Optional[Callable[["Image.Image", str], MessageImage]] = None
+    bot_name: Optional[str] = None
+    bot_instructions: Optional[str] = None
 
     def allows(self, level: str) -> bool:
         return access_rank(level) <= access_rank(self.access)
@@ -128,24 +142,37 @@ class Toolset:
     def get(self, name: str) -> Optional[Tool]:
         return self._tools.get(name)
 
-    async def call(self, context: ToolContext, name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
-        """Runs a tool; returns whether it succeeded and the result as JSON text for the model."""
+    async def execute(self, context: ToolContext, name: str, arguments: dict[str, Any]) -> tuple[bool, str, list[MessageImage]]:
+        """Runs a tool; returns whether it succeeded, the JSON text for the model, and any images it produced."""
         found = self._tools.get(name)
         if found is None:
-            return False, json.dumps({"error": f"unknown tool {name!r}"})
+            return False, json.dumps({"error": f"unknown tool {name!r}"}), []
         if not context.allows(found.access):
             needed = "Full access" if found.access == "full" else "Edit project"
-            return False, json.dumps(
-                {"error": f"{name} needs {found.access} access and this chat has {context.access}; ask the user to switch the chat's access to {needed}"}
+            return (
+                False,
+                json.dumps(
+                    {"error": f"{name} needs {found.access} access and this chat has {context.access}; ask the user to switch the chat's access to {needed}"}
+                ),
+                [],
             )
         try:
             result = await found.call(context, arguments)
         except Exception as error:  # reported to the model, which can retry differently
             message = error.args[0] if isinstance(error, KeyError) and error.args else str(error)
-            return False, json.dumps({"error": str(message) or type(error).__name__}, ensure_ascii=False)
+            return False, json.dumps({"error": str(message) or type(error).__name__}, ensure_ascii=False), []
         if found.mutates:
             context.changed.add("project")
+        images: list[MessageImage] = []
+        if isinstance(result, ToolResult):
+            images = list(result.images)
+            result = result.data
         text = json.dumps(result, ensure_ascii=False, default=str)
         if len(text) > RESULT_LIMIT:
             text = text[:RESULT_LIMIT] + "… (truncated)"
-        return True, text
+        return True, text, images
+
+    async def call(self, context: ToolContext, name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
+        """Runs a tool; returns whether it succeeded and the result as JSON text for the model."""
+        ok, text, _ = await self.execute(context, name, arguments)
+        return ok, text

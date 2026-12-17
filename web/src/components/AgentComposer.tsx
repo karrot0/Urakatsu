@@ -1,8 +1,8 @@
 // The Agent tab's prompt box: an auto-growing message field with the open page as context,
 // a searchable model picker, what the agent may do (access), and one send / stop button.
 
-import { ArrowUp, Check, ChevronDown, Cloud, Cpu, Eye, FileImage, PenLine, Search, ShieldCheck, Sparkles, Square, type LucideIcon } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { ArrowUp, Check, ChevronDown, Cloud, Cpu, Eye, FileImage, ImagePlus, PenLine, Search, ShieldCheck, Sparkles, Square, X, type LucideIcon } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
 
 import { cn } from "cn";
 
@@ -11,6 +11,21 @@ import { Popover, Tooltip } from "./primitives";
 
 const MIN_HEIGHT = 40;
 const MAX_HEIGHT = 200;
+
+function readImages(files: Iterable<File>): Promise<string[]> {
+  const imageFiles = Array.from(files).filter((file) => file.type.startsWith("image/"));
+  return Promise.all(
+    imageFiles.map(
+      (file) =>
+        new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+          reader.onerror = () => reject(new Error(`Could not read ${file.name || "image"}`));
+          reader.readAsDataURL(file);
+        }),
+    ),
+  ).then((urls) => urls.filter(Boolean));
+}
 
 export function AgentComposer({
   value,
@@ -28,6 +43,10 @@ export function AgentComposer({
   access,
   onAccess,
   commands,
+  images,
+  onAddImages,
+  onRemoveImage,
+  onImageError,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -44,9 +63,17 @@ export function AgentComposer({
   access: AgentAccess;
   onAccess: (access: AgentAccess) => void;
   commands: AgentCommand[];
+  images: string[];
+  onAddImages: (dataUrls: string[]) => void;
+  onRemoveImage: (index: number) => void;
+  onImageError?: (message: string) => void;
 }) {
   const field = useRef<HTMLTextAreaElement>(null);
-  const canSend = !disabled && !running && !!value.trim() && !!model;
+  const fileInput = useRef<HTMLInputElement>(null);
+  const selectedModel = models?.find((m) => m.id === model);
+  const supportsVision = selectedModel?.vision ?? false;
+  const canSend = !disabled && !running && (!!value.trim() || images.length > 0) && !!model && (images.length === 0 || supportsVision);
+  const [dragging, setDragging] = useState(false);
   const [active, setActive] = useState(0);
   const [dismissed, setDismissed] = useState(false);
   const typed = /^\/(\S*)$/.exec(value)?.[1];
@@ -108,14 +135,73 @@ export function AgentComposer({
     }
   };
 
+  const attachFiles = async (files: Iterable<File>) => {
+    const picked = Array.from(files).filter((file) => file.type.startsWith("image/"));
+    if (!picked.length) return;
+    if (!supportsVision) {
+      onImageError?.(`${selectedModel?.name ?? "The selected model"} cannot see images. Switch to a vision-capable model.`);
+      return;
+    }
+    try {
+      const urls = await readImages(picked);
+      if (urls.length) onAddImages(urls);
+    } catch (error) {
+      onImageError?.(error instanceof Error ? error.message : "Could not read attached image");
+    }
+  };
+
+  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files: File[] = [];
+    for (const item of Array.from(event.clipboardData?.items ?? [])) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      }
+    }
+    if (files.length) {
+      event.preventDefault();
+      void attachFiles(files);
+    }
+  };
+
+  const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (disabled || running) return;
+    if (Array.from(event.dataTransfer?.types ?? []).includes("Files")) {
+      event.preventDefault();
+      if (!dragging) setDragging(true);
+    }
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    setDragging(false);
+    if (disabled || running) return;
+    const files = Array.from(event.dataTransfer?.files ?? []).filter((f) => f.type.startsWith("image/"));
+    if (files.length) {
+      event.preventDefault();
+      void attachFiles(files);
+    }
+  };
+
+  const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files;
+    if (files?.length) void attachFiles(files);
+    event.target.value = "";
+  };
+
   return (
     <div className="flex-none p-2">
       <div
         className={cn(
           "flex flex-col rounded-card bg-surface shadow-[inset_0_0_0_1px_var(--border)] transition-shadow duration-100 ease-out",
           "focus-within:shadow-[inset_0_0_0_1px_var(--brand-line),var(--focus-ring)]",
+          dragging && "shadow-[inset_0_0_0_1px_var(--brand-line),var(--focus-ring)]",
           disabled && "opacity-60",
         )}
+        onDragOver={handleDragOver}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
+        }}
+        onDrop={handleDrop}
         onMouseDown={(event) => {
           // A click on the box's padding or toolbar background still lands in the field.
           if (event.target === event.currentTarget) {
@@ -124,14 +210,36 @@ export function AgentComposer({
           }
         }}
       >
-        {page && (
-          <div className="flex px-2 pt-2">
-            <Tooltip content="The assistant works on the open page unless you name another" side="top">
-              <span className="inline-flex h-[22px] max-w-full cursor-default items-center gap-1 rounded-pill bg-surface-fill px-1.5 text-xs text-fg-2">
-                <FileImage size={12} className="flex-none text-icon-2" />
-                <span className="truncate">{page}</span>
-              </span>
-            </Tooltip>
+        {(page || images.length > 0) && (
+          <div className="flex flex-col gap-1.5 px-2 pt-2">
+            {page && (
+              <div className="flex">
+                <Tooltip content="The assistant works on the open page unless you name another" side="top">
+                  <span className="inline-flex h-[22px] max-w-full cursor-default items-center gap-1 rounded-pill bg-surface-fill px-1.5 text-xs text-fg-2">
+                    <FileImage size={12} className="flex-none text-icon-2" />
+                    <span className="truncate">{page}</span>
+                  </span>
+                </Tooltip>
+              </div>
+            )}
+            {images.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {images.map((src, index) => (
+                  <div key={index} className="group relative size-12 overflow-hidden rounded-control bg-surface-sunk shadow-[inset_0_0_0_1px_var(--border-soft)]">
+                    <img src={src} alt={`Attachment ${index + 1}`} className="size-full object-cover" />
+                    <button
+                      type="button"
+                      aria-label={`Remove attachment ${index + 1}`}
+                      onClick={() => onRemoveImage(index)}
+                      className="absolute top-0.5 right-0.5 grid size-4 cursor-pointer place-items-center rounded-full bg-fg/80 text-surface transition-opacity hover:bg-fg focus-visible:outline-none"
+                    >
+                      <X size={10} />
+                    </button>
+                  </div>
+                ))}
+                {!supportsVision && <span className="text-[11px] text-danger">Selected model cannot see images</span>}
+              </div>
+            )}
           </div>
         )}
         {matches.length > 0 && (
@@ -174,10 +282,23 @@ export function AgentComposer({
           disabled={disabled}
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={keyDown}
+          onPaste={handlePaste}
         />
+        <input ref={fileInput} type="file" accept="image/*" multiple className="hidden" onChange={handleFileChange} />
         <div className="flex items-center gap-1 px-1.5 pb-1.5">
           <ModelPicker models={models} value={model} onChange={onModel} disabled={disabled} />
           <AccessPicker value={access} onChange={onAccess} disabled={disabled || running} />
+          <Tooltip content={supportsVision ? "Attach image (or paste / drop)" : "Selected model cannot see images"} side="top">
+            <button
+              type="button"
+              aria-label="Attach image"
+              disabled={disabled || running || !supportsVision}
+              onClick={() => fileInput.current?.click()}
+              className="grid size-7 flex-none cursor-pointer place-items-center rounded-control text-fg-2 transition-colors duration-[20ms] ease-in hover:bg-hover hover:text-fg focus-visible:shadow-focus focus-visible:outline-none disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent"
+            >
+              <ImagePlus size={14} />
+            </button>
+          </Tooltip>
           <span className="min-w-0 flex-1" />
           <span className="hidden flex-none text-[11px] text-fg-3 @[320px]/agent:inline">{running ? "Esc to stop" : "Enter to send"}</span>
           {running ? (
@@ -397,6 +518,7 @@ function ModelPicker({ models, value, onChange, disabled }: { models: AgentModel
                 <span className="truncate">{row.model.name}</span>
                 {row.model.name.toLowerCase() !== row.model.model.toLowerCase() && <span className="truncate text-[11px] text-fg-3">{row.model.model}</span>}
               </span>
+              {row.model.vision && <Eye size={12} className="flex-none text-icon-2" aria-label="Supports vision" />}
               {row.model.id === value && <Check size={14} className="flex-none text-brand" />}
             </button>
           ),

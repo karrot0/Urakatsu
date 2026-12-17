@@ -2,22 +2,61 @@
 // Conversations live on the server; a running turn keeps going when the tab is closed and
 // the panel re-attaches to it when it opens again.
 
-import { Check, ChevronRight, CircleAlert, KeyRound, LoaderCircle, LogIn, LogOut, MoreHorizontal, Plus, RefreshCw, Trash2, Wrench } from "lucide-react";
+import {
+  Check,
+  ChevronRight,
+  CircleAlert,
+  KeyRound,
+  Lightbulb,
+  LoaderCircle,
+  LogIn,
+  LogOut,
+  MoreHorizontal,
+  PanelLeft,
+  Play,
+  Plus,
+  RefreshCw,
+  Settings2,
+  Square,
+  Trash2,
+  Wrench,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "cn";
 
-import { agentApi, followTurn, type AgentAccess, type AgentCommand, type AgentModel, type ChatGptStatus, type ChatMessage, type ConversationSummary, type TurnEvent } from "../api/agent";
+import {
+  agentApi,
+  agentImageHref,
+  followTurn,
+  type AgentAccess,
+  type AgentCommand,
+  type AgentModel,
+  type BotBody,
+  type ChatGptStatus,
+  type ChatMessage,
+  type ConversationSummary,
+  type MessageImage,
+  type NeedsYouItem,
+  type TranslationBot,
+  type TurnEvent,
+} from "../api/agent";
 import { assetHref, describeError } from "../api/client";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useWorkspace } from "../state/workspace";
 import { AgentComposer as Composer } from "./AgentComposer";
+import { AgentSidebar } from "./AgentSidebar";
+import { BotAvatarTile, DEFAULT_COLORS, DEFAULT_PRESETS } from "./BotAvatar";
+import { BotSettings } from "./BotSettings";
 import { ActionMenu, Select, Tooltip, type Option } from "./primitives";
 
 const MODEL_KEY = "urakatsu.agent.model";
 const ACCESS_KEY = "urakatsu.agent.access";
+const SIDEBAR_KEY = "urakatsu.agent.sidebar";
 const ACCESS_LEVELS: AgentAccess[] = ["read", "edit", "full"];
+const MAX_ATTACHMENTS = 8;
 const chatKey = (projectId: string) => `urakatsu.agent.chat.${projectId}`;
 
 function stored(key: string): string {
@@ -40,7 +79,7 @@ function store(key: string, value: string | undefined): void {
 // ---- transcript model --------------------------------------------------------------------------
 
 type Item =
-  | { kind: "user"; text: string }
+  | { kind: "user"; text: string; images?: MessageImage[] }
   | { kind: "text"; text: string }
   | { kind: "reasoning"; text: string }
   | { kind: "tool"; id: string; name: string; args: Record<string, unknown>; status: "running" | "ok" | "error"; result?: string; progress?: string }
@@ -59,7 +98,7 @@ function failed(result: string): boolean {
 function fromMessages(messages: ChatMessage[]): Item[] {
   const items: Item[] = [];
   for (const message of messages) {
-    if (message.role === "user") items.push({ kind: "user", text: message.content });
+    if (message.role === "user") items.push({ kind: "user", text: message.content, images: message.images?.length ? message.images : undefined });
     else if (message.role === "assistant") {
       if (message.content) items.push({ kind: "text", text: message.content });
       for (const call of message.tool_calls) items.push({ kind: "tool", id: call.id, name: call.name, args: call.arguments, status: "running" });
@@ -80,7 +119,7 @@ function reduce(items: Item[], event: TurnEvent): Item[] {
   const last = items.at(-1);
   switch (event.type) {
     case "user":
-      return [...items, { kind: "user", text: event.content }];
+      return [...items, { kind: "user", text: event.content, images: event.images?.length ? event.images : undefined }];
     case "text":
       return last?.kind === "text" ? [...items.slice(0, -1), { kind: "text", text: last.text + event.delta }] : [...items, { kind: "text", text: event.delta }];
     case "reasoning":
@@ -125,15 +164,42 @@ export function AgentPanel() {
   });
   const [chats, setChats] = useState<ConversationSummary[]>([]);
   const [chatId, setChatId] = useState<string | undefined>();
+  const [bots, setBots] = useState<TranslationBot[]>([]);
+  const [botPresets, setBotPresets] = useState<string[]>(DEFAULT_PRESETS);
+  const [botColors, setBotColors] = useState<string[]>(DEFAULT_COLORS);
+  const [canGenerateAvatar, setCanGenerateAvatar] = useState(false);
+  const [activeBotId, setActiveBotId] = useState<string | undefined>();
+  const [editingBotId, setEditingBotId] = useState<string | "new" | undefined>();
+  const [sidebarOpen, setSidebarOpen] = useState(() => stored(SIDEBAR_KEY) !== "0");
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [items, setItems] = useState<Item[]>([]);
   const [running, setRunning] = useState(false);
   const [draft, setDraft] = useState("");
+  const [attachments, setAttachments] = useState<string[]>([]);
   const [error, setError] = useState<string>();
   const [commands, setCommands] = useState<AgentCommand[]>([]);
   const unfollow = useRef<(() => void) | null>(null);
   const opened = useRef(0);
   const live = useRef<Item[]>([]);
   const bottom = useRef<HTMLDivElement>(null);
+
+  useEffect(() => store(SIDEBAR_KEY, sidebarOpen ? "1" : "0"), [sidebarOpen]);
+
+  const loadBots = useCallback(async () => {
+    try {
+      const listing = await agentApi.bots(projectId);
+      setBots(listing.bots);
+      if (listing.presets?.length) setBotPresets(listing.presets);
+      if (listing.colors?.length) setBotColors(listing.colors);
+      setCanGenerateAvatar(listing.can_generate_avatar);
+    } catch {
+      /* keep current list */
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    void loadBots();
+  }, [loadBots]);
 
   useEffect(() => {
     agentApi.commands().then(setCommands, () => setCommands([]));
@@ -145,12 +211,17 @@ export function AgentPanel() {
       const [status, list] = await Promise.all([agentApi.chatgpt(), agentApi.models(refresh)]);
       setAccount(status);
       setModels(list.models);
-      if (list.stale) setModels((await agentApi.models(true)).models);
+      if (list.stale) {
+        setModels((await agentApi.models(true)).models);
+        void loadBots();
+      } else if (refresh) {
+        void loadBots();
+      }
     } catch (e) {
       setModels((current) => current ?? []);
       setError(describeError(e));
     }
-  }, []);
+  }, [loadBots]);
 
   useEffect(() => {
     void loadModels();
@@ -291,10 +362,27 @@ export function AgentPanel() {
     bottom.current?.scrollIntoView({ block: "end" });
   }, [items]);
 
-  const send = async (text: string) => {
+  const addImages = useCallback((urls: string[]) => {
+    setError(undefined);
+    setAttachments((current) => {
+      const merged = [...current, ...urls];
+      if (merged.length > MAX_ATTACHMENTS) {
+        setError(`At most ${MAX_ATTACHMENTS} images can be attached to one message.`);
+        return merged.slice(0, MAX_ATTACHMENTS);
+      }
+      return merged;
+    });
+  }, []);
+
+  const removeImage = useCallback((index: number) => {
+    setAttachments((current) => current.filter((_, i) => i !== index));
+  }, []);
+
+  const send = async (text: string, images: string[] = []) => {
     const message = text.trim();
-    if (!message || !model || running) return;
+    if ((!message && images.length === 0) || !model || running) return;
     setDraft("");
+    setAttachments([]);
     setError(undefined);
     try {
       const { conversation_id } = await agentApi.send({
@@ -304,12 +392,16 @@ export function AgentPanel() {
         project_id: projectId,
         page_id: ws.pageId,
         selection: ws.blockId ? [ws.blockId] : [],
+        access,
+        images: images.length ? images : undefined,
       });
       if (conversation_id === chatId) void open(conversation_id);
       else setChatId(conversation_id);
       void loadChats();
+      if (activeBotId) void loadBots();
     } catch (e) {
       setDraft(message);
+      setAttachments(images);
       setError(describeError(e));
     }
   };
@@ -323,7 +415,113 @@ export function AgentPanel() {
     void loadChats();
   };
 
-  const chatOptions: Option[] = useMemo(() => chats.map((c) => ({ value: c.id, label: c.title })), [chats]);
+  const activeBot = useMemo(() => bots.find((b) => b.id === activeBotId), [bots, activeBotId]);
+  const editingBot = useMemo(
+    () => (editingBotId && editingBotId !== "new" ? bots.find((b) => b.id === editingBotId) ?? null : null),
+    [bots, editingBotId],
+  );
+  const anyBotRunning = useMemo(() => bots.some((b) => b.status === "running"), [bots]);
+  const totalNeedsYou = useMemo(() => bots.reduce((sum, b) => sum + b.needs_you_count, 0), [bots]);
+  const prevRunning = useRef(false);
+
+  // Poll bots while any bot is running, and refresh the open Home Chat when a run completes.
+  useEffect(() => {
+    if (!anyBotRunning) {
+      if (prevRunning.current && activeBot?.home_conversation_id) {
+        void open(activeBot.home_conversation_id);
+        if (projectId) void ws.reloadProject(projectId);
+      }
+      prevRunning.current = false;
+      return;
+    }
+    prevRunning.current = true;
+    const timer = window.setInterval(() => void loadBots(), 2000);
+    return () => window.clearInterval(timer);
+  }, [anyBotRunning, activeBot?.home_conversation_id, loadBots, open, projectId, ws]);
+
+  const selectBotHome = useCallback(
+    (bot: TranslationBot) => {
+      setEditingBotId(undefined);
+      setActiveBotId(bot.id);
+      setDrawerOpen(false);
+      if (bot.home_conversation_id) setChatId(bot.home_conversation_id);
+      if (bot.settings.model && models?.some((m) => m.id === bot.settings.model)) setModel(bot.settings.model);
+      if (ACCESS_LEVELS.includes(bot.settings.access)) setAccess(bot.settings.access);
+    },
+    [models],
+  );
+
+  const selectRegularChat = useCallback((id: string | undefined) => {
+    setEditingBotId(undefined);
+    setActiveBotId(undefined);
+    setDrawerOpen(false);
+    setChatId(id);
+  }, []);
+
+  const saveBot = async (body: BotBody) => {
+    const saved = editingBotId && editingBotId !== "new" ? await agentApi.updateBot(editingBotId, body) : await agentApi.createBot(body);
+    await loadBots();
+    await loadChats();
+    selectBotHome(saved);
+  };
+
+  const triggerBotRun = async (bot: TranslationBot) => {
+    setError(undefined);
+    try {
+      await agentApi.runBot(bot.id, projectId);
+      await loadBots();
+    } catch (e) {
+      setError(describeError(e));
+    }
+  };
+
+  const triggerBotStop = async (bot: TranslationBot) => {
+    try {
+      await agentApi.stopBot(bot.id);
+      await loadBots();
+    } catch (e) {
+      setError(describeError(e));
+    }
+  };
+
+  const triggerBotReset = async (bot: TranslationBot) => {
+    try {
+      await agentApi.resetBot(bot.id);
+      await loadBots();
+    } catch (e) {
+      setError(describeError(e));
+    }
+  };
+
+  const triggerBotDelete = async (bot: TranslationBot) => {
+    try {
+      await agentApi.deleteBot(bot.id);
+      if (activeBotId === bot.id) {
+        setActiveBotId(undefined);
+        setChatId(undefined);
+      }
+      setEditingBotId(undefined);
+      await loadBots();
+      await loadChats();
+    } catch (e) {
+      setError(describeError(e));
+    }
+  };
+
+  const handleNeedsYou = async (botId: string, itemId: string, dismiss = false) => {
+    try {
+      await agentApi.resolveNeedsYou(botId, itemId, dismiss);
+      await loadBots();
+    } catch (e) {
+      setError(describeError(e));
+    }
+  };
+
+  const botHomeIds = useMemo(() => new Set(bots.map((b) => b.home_conversation_id).filter(Boolean)), [bots]);
+  const chatOptions: Option[] = useMemo(
+    () => chats.filter((c) => !botHomeIds.has(c.id)).map((c) => ({ value: c.id, label: c.title })),
+    [chats, botHomeIds],
+  );
   const noModels = models !== null && models.length === 0;
   const lastSent = useMemo(() => [...items].reverse().find((item) => item.kind === "user")?.text, [items]);
   const pageLabel = useMemo(() => {
@@ -333,67 +531,296 @@ export function AgentPanel() {
     return chapter ? `${chapter.name} · ${page.name}` : page.name;
   }, [ws.project, ws.pageId]);
 
+  const openNeeds = useMemo(() => (activeBot ? activeBot.needs_you.filter((n) => !n.resolved) : []), [activeBot]);
+
+  const sidebarProps = {
+    bots,
+    chats,
+    activeBotId,
+    activeChatId: chatId,
+    editingBotId,
+    onSelectBotHome: selectBotHome,
+    onEditBot: (bot: TranslationBot) => {
+      setActiveBotId(bot.id);
+      setEditingBotId(bot.id);
+      setDrawerOpen(false);
+    },
+    onCreateBot: () => {
+      setEditingBotId("new");
+      setDrawerOpen(false);
+    },
+    onRunBot: (bot: TranslationBot) => void triggerBotRun(bot),
+    onStopBot: (bot: TranslationBot) => void triggerBotStop(bot),
+    onSelectChat: (id: string) => selectRegularChat(id),
+    onNewChat: () => selectRegularChat(undefined),
+  };
+
   return (
-    <div className="@container/agent flex min-h-0 flex-1 flex-col">
-      <header className="flex h-[38px] flex-none items-center gap-1 px-2 shadow-[inset_0_-1px_0_var(--border-soft)]">
-        <div className="min-w-0 flex-1">
-          {chatOptions.length > 0 ? (
-            <Select size="sm" label="Conversation" value={chatId ?? null} placeholder="New chat" options={chatOptions} onChange={setChatId} className="w-full" />
-          ) : (
-            <span className="px-1 text-xs font-semibold">New chat</span>
-          )}
+    <div className="@container/agent relative flex min-h-0 flex-1 overflow-hidden">
+      {/* Side-by-side sidebar when panel is wide */}
+      {sidebarOpen && <AgentSidebar {...sidebarProps} className="hidden w-[212px] flex-none @[500px]/agent:flex" />}
+
+      {/* Slide-over sidebar drawer when panel is narrow */}
+      {drawerOpen && (
+        <div className="absolute inset-0 z-30 flex @[500px]/agent:hidden">
+          <AgentSidebar {...sidebarProps} className="z-10 w-[236px] max-w-[85%] flex-none shadow-overlay" />
+          <button
+            type="button"
+            aria-label="Close sidebar"
+            className="flex-1 bg-black/40"
+            onClick={() => setDrawerOpen(false)}
+          />
         </div>
-        <Tooltip content="New chat" side="bottom">
-          <Button variant="ghost" size="icon-sm" aria-label="New chat" disabled={!chatId} onClick={() => setChatId(undefined)}>
-            <Plus size={14} />
-          </Button>
-        </Tooltip>
-        <AccountMenu
-          account={account}
-          canDelete={!!chatId && !running}
-          onDelete={() => void remove()}
-          onSignIn={() => void startSignIn()}
-          onSignOut={() => void signOut()}
-          onRefresh={() => void loadModels(true)}
-        />
-      </header>
+      )}
 
-      <ScrollArea className="flex-1" contentClassName="flex flex-col gap-3 px-3 py-3">
-        {!projectId && <p className="text-xs text-fg-2">Open a project so the assistant can work in it.</p>}
-        {signIn && !noModels && <SignInPending url={signIn.url} onCancel={cancelSignIn} />}
-        {noModels ? (
-          <SignInCard signIn={signIn} onSignIn={() => void startSignIn()} onCancel={cancelSignIn} openProviders={() => ws.setSettingsOpen(true, "providers")} />
-        ) : items.length === 0 ? (
-          <Suggestions disabled={!model || !projectId} onPick={(text) => void send(text)} />
+      {/* Main pane: Bot Settings OR Bot Home Chat / Regular Chat */}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {editingBotId ? (
+          <BotSettings
+            key={editingBotId}
+            bot={editingBot}
+            projectId={projectId}
+            projectName={ws.project?.name}
+            models={models}
+            defaultModel={model}
+            presets={botPresets}
+            colors={botColors}
+            canGenerateAvatar={canGenerateAvatar}
+            onSave={saveBot}
+            onBack={() => setEditingBotId(undefined)}
+            onRun={editingBot ? () => triggerBotRun(editingBot) : undefined}
+            onStop={editingBot ? () => triggerBotStop(editingBot) : undefined}
+            onReset={editingBot ? () => triggerBotReset(editingBot) : undefined}
+            onDelete={editingBot ? () => triggerBotDelete(editingBot) : undefined}
+          />
         ) : (
-          items.map((item, index) => <Entry key={index} item={item} />)
-        )}
-        {running && items.at(-1)?.kind !== "text" && items.at(-1)?.kind !== "tool" && (
-          <span className="flex items-center gap-1.5 text-xs text-fg-3">
-            <LoaderCircle size={12} className="animate-spin" /> Working
-          </span>
-        )}
-        {error && <Notice>{error}</Notice>}
-        <div ref={bottom} />
-      </ScrollArea>
+          <>
+            <header className="flex h-[38px] flex-none items-center gap-1 px-2 shadow-[inset_0_-1px_0_var(--border-soft)]">
+              <Tooltip content="Toggle agents sidebar" side="bottom">
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="Toggle agents sidebar"
+                  className="relative hidden @[500px]/agent:inline-flex"
+                  onClick={() => setSidebarOpen((v) => !v)}
+                >
+                  <PanelLeft size={14} />
+                  {!sidebarOpen && totalNeedsYou > 0 && <span className="absolute top-1 right-1 size-1.5 rounded-full bg-brand" />}
+                </Button>
+              </Tooltip>
+              <Tooltip content="Bots & chats" side="bottom">
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="Open bots & chats"
+                  className="relative @[500px]/agent:hidden"
+                  onClick={() => setDrawerOpen((v) => !v)}
+                >
+                  <PanelLeft size={14} />
+                  {totalNeedsYou > 0 && <span className="absolute top-1 right-1 size-1.5 rounded-full bg-brand" />}
+                </Button>
+              </Tooltip>
 
-      <Composer
-        value={draft}
-        onChange={setDraft}
-        onSend={() => void send(draft)}
-        onStop={stop}
-        running={running}
-        disabled={noModels || !projectId}
-        placeholder={!projectId ? "Open a project first" : running ? "The assistant is working" : "Ask anything, or type / for commands"}
-        lastSent={lastSent}
-        page={pageLabel}
-        models={models}
-        model={model}
-        onModel={setModel}
-        access={access}
-        onAccess={setAccess}
-        commands={commands}
-      />
+              {activeBot ? (
+                <>
+                  <div className="flex min-w-0 flex-1 items-center gap-2 pl-0.5">
+                    <BotAvatarTile avatar={activeBot.avatar} name={activeBot.name} size="sm" />
+                    <div className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate text-xs leading-3.5 font-semibold text-fg">{activeBot.name}</span>
+                      <span className="truncate text-[10px] leading-3 text-fg-3">
+                        {activeBot.status === "running" ? activeBot.status_text || "Running…" : "Home Chat"}
+                      </span>
+                    </div>
+                  </div>
+                  <Tooltip content={activeBot.status === "running" ? "Stop bot" : "Run bot now"} side="bottom">
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={activeBot.status === "running" ? "Stop bot" : "Run bot now"}
+                      onClick={() => void (activeBot.status === "running" ? triggerBotStop(activeBot) : triggerBotRun(activeBot))}
+                    >
+                      {activeBot.status === "running" ? <Square size={11} fill="currentColor" /> : <Play size={12} fill="currentColor" />}
+                    </Button>
+                  </Tooltip>
+                  <Tooltip content="Bot settings" side="bottom">
+                    <Button variant="ghost" size="icon-sm" aria-label="Bot settings" onClick={() => setEditingBotId(activeBot.id)}>
+                      <Settings2 size={14} />
+                    </Button>
+                  </Tooltip>
+                </>
+              ) : (
+                <>
+                  <div className="min-w-0 flex-1">
+                    {chatOptions.length > 0 ? (
+                      <Select
+                        size="sm"
+                        label="Conversation"
+                        value={chatId ?? null}
+                        placeholder="New chat"
+                        options={chatOptions}
+                        onChange={(id) => selectRegularChat(id)}
+                        className="w-full"
+                      />
+                    ) : (
+                      <span className="px-1 text-xs font-semibold">New chat</span>
+                    )}
+                  </div>
+                  <Tooltip content="New chat" side="bottom">
+                    <Button variant="ghost" size="icon-sm" aria-label="New chat" disabled={!chatId} onClick={() => selectRegularChat(undefined)}>
+                      <Plus size={14} />
+                    </Button>
+                  </Tooltip>
+                </>
+              )}
+
+              <AccountMenu
+                account={account}
+                canDelete={!!chatId && !running && !activeBot}
+                onDelete={() => void remove()}
+                onSignIn={() => void startSignIn()}
+                onSignOut={() => void signOut()}
+                onRefresh={() => void loadModels(true)}
+              />
+            </header>
+
+            <ScrollArea className="flex-1" contentClassName="flex flex-col gap-3 px-3 py-3">
+              {activeBot && openNeeds.length > 0 && (
+                <div className="flex flex-col gap-1.5">
+                  {openNeeds.map((item) => (
+                    <NeedsYouCard
+                      key={item.id}
+                      item={item}
+                      onOpenPage={item.page_id ? () => ws.selectPage(item.page_id!) : undefined}
+                      onResolve={() => void handleNeedsYou(activeBot.id, item.id, false)}
+                      onDismiss={() => void handleNeedsYou(activeBot.id, item.id, true)}
+                    />
+                  ))}
+                </div>
+              )}
+
+              {!projectId && <p className="text-xs text-fg-2">Open a project so the assistant can work in it.</p>}
+              {signIn && !noModels && <SignInPending url={signIn.url} onCancel={cancelSignIn} />}
+              {noModels ? (
+                <SignInCard signIn={signIn} onSignIn={() => void startSignIn()} onCancel={cancelSignIn} openProviders={() => ws.setSettingsOpen(true, "providers")} />
+              ) : items.length === 0 ? (
+                activeBot ? (
+                  <BotHomeEmpty bot={activeBot} onRun={() => void triggerBotRun(activeBot)} onSettings={() => setEditingBotId(activeBot.id)} />
+                ) : (
+                  <Suggestions disabled={!model || !projectId} onPick={(text) => void send(text)} />
+                )
+              ) : (
+                items.map((item, index) => <Entry key={index} item={item} />)
+              )}
+              {running && items.at(-1)?.kind !== "text" && items.at(-1)?.kind !== "tool" && (
+                <span className="flex items-center gap-1.5 text-xs text-fg-3">
+                  <LoaderCircle size={12} className="animate-spin" /> Working
+                </span>
+              )}
+              {error && <Notice>{error}</Notice>}
+              <div ref={bottom} />
+            </ScrollArea>
+
+            <Composer
+              value={draft}
+              onChange={setDraft}
+              onSend={() => void send(draft, attachments)}
+              onStop={stop}
+              running={running}
+              disabled={noModels || !projectId}
+              placeholder={
+                !projectId
+                  ? "Open a project first"
+                  : running
+                    ? "The assistant is working"
+                    : activeBot
+                      ? `Message ${activeBot.name}…`
+                      : "Ask anything, paste an image, or type / for commands"
+              }
+              lastSent={lastSent}
+              page={pageLabel}
+              models={models}
+              model={model}
+              onModel={setModel}
+              access={access}
+              onAccess={setAccess}
+              commands={commands}
+              images={attachments}
+              onAddImages={addImages}
+              onRemoveImage={removeImage}
+              onImageError={setError}
+            />
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function NeedsYouCard({
+  item,
+  onOpenPage,
+  onResolve,
+  onDismiss,
+}: {
+  item: NeedsYouItem;
+  onOpenPage?: () => void;
+  onResolve: () => void;
+  onDismiss: () => void;
+}) {
+  return (
+    <div
+      className={cn(
+        "flex flex-col gap-1.5 rounded-card px-2.5 py-2 text-xs shadow-[inset_0_0_0_1px_var(--border)]",
+        item.kind === "error" ? "bg-danger-weak/60 shadow-[inset_0_0_0_1px_var(--danger-line)]" : "bg-surface",
+      )}
+    >
+      <div className="flex items-start gap-1.5">
+        <Lightbulb size={13} className={cn("mt-0.5 flex-none", item.kind === "error" ? "text-danger" : "text-brand")} />
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="font-medium text-fg">{item.title}</span>
+          {item.detail && <span className="text-[11px] leading-4 text-fg-2">{item.detail}</span>}
+        </div>
+        <button
+          type="button"
+          aria-label="Dismiss"
+          onClick={onDismiss}
+          className="grid size-5 flex-none cursor-pointer place-items-center rounded-control text-fg-3 hover:bg-hover hover:text-fg"
+        >
+          <X size={11} />
+        </button>
+      </div>
+      <div className="flex items-center justify-end gap-1">
+        {onOpenPage && (
+          <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={onOpenPage}>
+            Open page
+          </Button>
+        )}
+        <Button size="sm" className="h-6 px-2 text-[11px]" onClick={onResolve}>
+          <Check size={11} /> Done
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function BotHomeEmpty({ bot, onRun, onSettings }: { bot: TranslationBot; onRun: () => void; onSettings: () => void }) {
+  return (
+    <div className="flex flex-col items-center gap-2.5 pt-6 text-center">
+      <BotAvatarTile avatar={bot.avatar} name={bot.name} size="lg" className="size-16 rounded-[14px] shadow-raised" />
+      <div className="flex flex-col gap-0.5">
+        <h3 className="text-sm font-semibold text-fg">{bot.name}</h3>
+        <p className="max-w-[260px] text-xs text-fg-2">
+          Home Chat for automated chapter translation. Run it now, adjust frequency & stages, or chat directly.
+        </p>
+      </div>
+      <div className="flex items-center gap-1.5 pt-1">
+        <Button size="sm" className="h-7 px-2.5 text-xs" disabled={bot.status === "running"} onClick={onRun}>
+          <Play size={11} fill="currentColor" /> Run now
+        </Button>
+        <Button variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={onSettings}>
+          <Settings2 size={12} /> Settings
+        </Button>
+      </div>
     </div>
   );
 }
@@ -575,6 +1002,7 @@ const TOOL_LABELS: Record<string, string> = {
   list_projects: "Listed projects",
   get_project: "Read the project",
   get_page: "Read a page",
+  view_page: "Viewed a page",
   search_text: "Searched text",
   get_translation_settings: "Read translation settings",
   list_translation_models: "Listed translation models",
@@ -585,6 +1013,7 @@ const TOOL_LABELS: Record<string, string> = {
   create_text_block: "Added a text block",
   delete_text_blocks: "Deleted text blocks",
   edit_image: "Edited the art",
+  fill_region: "Repainted a region",
   undo: "Undid a change",
   redo: "Redid a change",
   run_pipeline: "Ran the pipeline",
@@ -597,6 +1026,39 @@ interface EditResult {
   page: { width: number; height: number };
   region: { x: number; y: number; width: number; height: number };
   revision: number;
+}
+
+interface ViewResult {
+  page_id: string;
+  name?: string;
+  view?: string;
+  image_id?: string;
+  sent?: { width: number; height: number };
+}
+
+/** A thumbnail of the page or crop the model inspected; a click opens the page. */
+function ViewPreview({ result }: { result: string }) {
+  const ws = useWorkspace();
+  let viewed: ViewResult;
+  try {
+    viewed = JSON.parse(result) as ViewResult;
+  } catch {
+    return null;
+  }
+  if (!viewed.image_id) return null;
+  return (
+    <button
+      type="button"
+      onClick={() => viewed.page_id && ws.selectPage(viewed.page_id)}
+      className="self-start overflow-hidden rounded-control bg-surface-sunk shadow-[inset_0_0_0_1px_var(--border-soft)]"
+    >
+      <img
+        alt={viewed.name ? `${viewed.name} (${viewed.view ?? "rendered"})` : "Viewed page"}
+        src={agentImageHref(viewed.image_id)}
+        className="block max-h-40 max-w-full object-contain"
+      />
+    </button>
+  );
 }
 
 /** The edited region of the page as it renders now; a click opens the page. */
@@ -643,7 +1105,23 @@ function pretty(text: string): string {
 function Entry({ item }: { item: Item }) {
   switch (item.kind) {
     case "user":
-      return <div className="self-end max-w-[88%] rounded-card bg-surface-fill px-3 py-2 text-sm whitespace-pre-wrap [word-break:break-word]">{item.text}</div>;
+      return (
+        <div className="flex max-w-[88%] flex-col gap-1.5 self-end rounded-card bg-surface-fill px-3 py-2 text-sm whitespace-pre-wrap [word-break:break-word]">
+          {item.images && item.images.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {item.images.map((image) => (
+                <img
+                  key={image.id}
+                  src={agentImageHref(image.id)}
+                  alt={image.label || "Attached image"}
+                  className="max-h-40 max-w-full rounded-control bg-surface-sunk object-contain shadow-[inset_0_0_0_1px_var(--border-soft)]"
+                />
+              ))}
+            </div>
+          )}
+          {item.text && <span>{item.text}</span>}
+        </div>
+      );
     case "text":
       return <div className="text-sm leading-5 whitespace-pre-wrap [word-break:break-word]">{inline(item.text)}</div>;
     case "reasoning":
@@ -681,13 +1159,24 @@ function Entry({ item }: { item: Item }) {
           </div>
         </details>
       );
-      if (item.name !== "edit_image" || item.status !== "ok" || !item.result) return details;
-      return (
-        <div className="flex flex-col gap-1.5">
-          {details}
-          <EditPreview result={item.result} />
-        </div>
-      );
+      if (item.status !== "ok" || !item.result) return details;
+      if (item.name === "edit_image") {
+        return (
+          <div className="flex flex-col gap-1.5">
+            {details}
+            <EditPreview result={item.result} />
+          </div>
+        );
+      }
+      if (item.name === "view_page") {
+        return (
+          <div className="flex flex-col gap-1.5">
+            {details}
+            <ViewPreview result={item.result} />
+          </div>
+        );
+      }
+      return details;
     }
   }
 }

@@ -85,6 +85,8 @@ class ChatBackend(ABC):
     # The model's context window in tokens, when the backend knows it; the loop assumes
     # ``compaction.DEFAULT_CONTEXT_WINDOW`` otherwise.
     context_window: Optional[int] = None
+    # Whether the model accepts image inputs (page views and user-attached images).
+    vision: bool = False
     # Held for a whole turn by a backend whose model lives in this process's pipeline, so idle
     # unload does not stop it between or during model steps.
     keep_loaded: Optional[Callable[[], ContextManager[None]]] = None

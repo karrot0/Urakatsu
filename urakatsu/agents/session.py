@@ -19,6 +19,8 @@ A slash command (``commands.py``) runs its tool without a model (``run_command``
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import hashlib
 import json
 import logging
 import time
@@ -27,13 +29,28 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Optional
 
+from PIL import Image
+
 from urakatsu.core.config import home
 
 from .agent import Agent, get_agent
 from .backends.base import ChatBackend, failure_kind
 from .commands import Command
 from .compaction import ContextBudget, fit
-from .messages import Message, ReasoningDelta, TextDelta, ToolCall, ToolCallRequest, ToolSpec, new_id, parse_arguments
+from .messages import (
+    Message,
+    MessageImage,
+    ReasoningDelta,
+    TextDelta,
+    ToolCall,
+    ToolCallRequest,
+    ToolSpec,
+    data_url_from_bytes,
+    decode_image_data_url,
+    encode_vision_image,
+    new_id,
+    parse_arguments,
+)
 from .tools import ToolContext
 
 log = logging.getLogger(__name__)
@@ -81,10 +98,72 @@ class ConversationStore:
     def __init__(self, root: Optional[Path] = None):
         self.root = root or home() / "agents" / "conversations"
 
+    @property
+    def images_dir(self) -> Path:
+        return self.root / "images"
+
     def _path(self, conversation_id: str) -> Path:
         if not conversation_id.replace("_", "").isalnum():
             raise KeyError(f"no conversation {conversation_id}")
         return self.root / f"{conversation_id}.json"
+
+    def _image_path(self, image_id: str) -> Path:
+        if not image_id or not image_id.isalnum():
+            raise KeyError(f"no image {image_id}")
+        return self.images_dir / f"{image_id}.jpg"
+
+    def save_image(self, image: Image.Image, label: str = "") -> MessageImage:
+        """Normalizes ``image`` as JPEG, writes it content-addressed under ``images/``, and returns its record."""
+        data, width, height = encode_vision_image(image)
+        image_id = hashlib.sha256(data).hexdigest()[:20]
+        path = self._image_path(image_id)
+        if not path.exists():
+            self.images_dir.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(".tmp")
+            temporary.write_bytes(data)
+            temporary.replace(path)
+        return MessageImage(
+            id=image_id,
+            media_type="image/jpeg",
+            width=width,
+            height=height,
+            label=label,
+            data_url=data_url_from_bytes(data),
+        )
+
+    def save_image_data_url(self, data_url: str, label: str = "") -> MessageImage:
+        return self.save_image(decode_image_data_url(data_url), label=label)
+
+    def get_image(self, image_id: str) -> tuple[bytes, str]:
+        path = self._image_path(image_id)
+        if not path.exists():
+            raise KeyError(f"no image {image_id}")
+        return path.read_bytes(), "image/jpeg"
+
+    def image_data_url(self, image_id: str) -> Optional[str]:
+        try:
+            data, media_type = self.get_image(image_id)
+        except (KeyError, OSError):
+            return None
+        return data_url_from_bytes(data, media_type)
+
+    def hydrate(self, messages: list[Message]) -> list[Message]:
+        """Populates ``data_url`` on every image that survived compaction, without mutating ``messages``."""
+        out: list[Message] = []
+        for message in messages:
+            if not message.images:
+                out.append(message)
+                continue
+            loaded: list[MessageImage] = []
+            for img in message.images:
+                if img.data_url:
+                    loaded.append(img)
+                elif img.id:
+                    url = self.image_data_url(img.id)
+                    if url:
+                        loaded.append(dataclasses.replace(img, data_url=url))
+            out.append(dataclasses.replace(message, images=loaded))
+        return out
 
     def create(self, agent: str, model: str, project_id: Optional[str]) -> Conversation:
         get_agent(agent)
@@ -154,6 +233,7 @@ async def run_turn(
     context: ToolContext,
     publish: Callable[[dict[str, Any]], None],
     save: Callable[[Conversation], None],
+    hydrate: Optional[Callable[[list[Message]], list[Message]]] = None,
 ) -> str:
     """Runs model steps and tool calls until the model stops calling tools; returns the final status."""
     toolset = agent.toolset()
@@ -165,7 +245,7 @@ async def run_turn(
         for _ in range(MAX_STEPS):
             text = []
             publish({"type": "step", "model": backend.ref})
-            requests = await _model_step(conversation, agent, backend, context, specs, budget, publish, text)
+            requests = await _model_step(conversation, agent, backend, context, specs, budget, publish, text, hydrate)
             calls: list[tuple[ToolCall, Optional[str]]] = []
             for request in requests:
                 try:
@@ -180,10 +260,10 @@ async def run_turn(
             for call, problem in calls:
                 publish({"type": "tool_call", "id": call.id, "name": call.name, "arguments": call.arguments})
                 if problem is None:
-                    ok, result = await toolset.call(context, call.name, call.arguments)
+                    ok, result, images = await toolset.execute(context, call.name, call.arguments)
                 else:
-                    ok, result = False, json.dumps({"error": problem})
-                conversation.messages.append(Message("tool", result, tool_call_id=call.id, name=call.name))
+                    ok, result, images = False, json.dumps({"error": problem}), []
+                conversation.messages.append(Message("tool", result, tool_call_id=call.id, name=call.name, images=images))
                 save(conversation)
                 publish(
                     {
@@ -219,6 +299,7 @@ async def _model_step(
     budget: ContextBudget,
     publish: Callable[[dict[str, Any]], None],
     text: list[str],
+    hydrate: Optional[Callable[[list[Message]], list[Message]]] = None,
 ) -> list[ToolCallRequest]:
     """Streams one model step into ``text`` and returns the tool calls it asked for, sending
     the step again after a failure that may pass."""
@@ -227,6 +308,8 @@ async def _model_step(
         requests: list[ToolCallRequest] = []
         system = agent.instructions(context)
         messages = fit(conversation.messages, budget.for_messages(system, specs))
+        if hydrate is not None and backend.vision:
+            messages = hydrate(messages)
         try:
             async for event in backend.stream(system, messages, specs):
                 if isinstance(event, TextDelta):
@@ -325,19 +408,24 @@ class Turns:
         backend: Optional[ChatBackend],
         context: ToolContext,
         command: Optional[tuple[Command, dict[str, Any]]] = None,
+        images: Optional[list[MessageImage]] = None,
     ) -> Turn:
         """Starts a model turn, or with ``command`` (and its tool arguments) runs a slash command, which needs no backend."""
         if self.running(conversation.id):
             raise ValueError("the assistant is still answering; stop it first")
+        attached = list(images or [])
         if not conversation.messages:
-            conversation.title = _title(text)
+            conversation.title = _title(text) or ("Image" if len(attached) == 1 else f"{len(attached)} images")
         if backend is not None:
             conversation.model = backend.ref
-        conversation.messages.append(Message("user", text))
+        conversation.messages.append(Message("user", text, images=attached))
         self.store.save(conversation)
         turn = Turn(conversation.id)
         self.turns[conversation.id] = turn
-        turn.publish({"type": "user", "content": text})
+        event: dict[str, Any] = {"type": "user", "content": text}
+        if attached:
+            event["images"] = [image.to_json() for image in attached]
+        turn.publish(event)
 
         async def runner() -> None:
             try:
@@ -346,7 +434,9 @@ class Turns:
                 else:
                     assert backend is not None
                     with backend.keep_loaded() if backend.keep_loaded else nullcontext():
-                        turn.status = await run_turn(conversation, agent, backend, context, turn.publish, self.store.save)
+                        turn.status = await run_turn(
+                            conversation, agent, backend, context, turn.publish, self.store.save, hydrate=self.store.hydrate
+                        )
             finally:
                 turn.publish({"type": "done", "status": turn.status})
                 turn.finish()

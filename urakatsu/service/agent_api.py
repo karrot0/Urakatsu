@@ -12,16 +12,17 @@ import json
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
 from urakatsu.agents import AgentService
 from urakatsu.agents.backends.base import AgentError
+from urakatsu.agents.bots import AVATAR_COLORS, AVATAR_PRESETS, BotBody
 from urakatsu.agents.tools import DEFAULT_ACCESS
 
 
 class MessageBody(BaseModel):
-    text: str
+    text: str = ""
     model: str
     agent: str = "assistant"
     conversation_id: Optional[str] = None
@@ -29,6 +30,16 @@ class MessageBody(BaseModel):
     page_id: Optional[str] = None
     selection: list[str] = []
     access: str = DEFAULT_ACCESS
+    images: list[str] = []
+
+
+class AvatarUploadBody(BaseModel):
+    data_url: str
+
+
+class AvatarGenerateBody(BaseModel):
+    prompt: str
+    bg: str = "#bae6fd"
 
 
 def _guard(fn, *args, **kwargs):
@@ -94,13 +105,89 @@ def agent_router(agents: AgentService) -> APIRouter:
     async def send_message(body: MessageBody):
         try:
             conversation_id = await agents.send(
-                body.conversation_id, body.text, body.model, body.agent, body.project_id, body.page_id, body.selection, body.access
+                body.conversation_id,
+                body.text,
+                body.model,
+                body.agent,
+                body.project_id,
+                body.page_id,
+                body.selection,
+                body.access,
+                body.images,
             )
         except KeyError as error:
             raise HTTPException(404, str(error.args[0]) if error.args else "not found") from error
         except (ValueError, AgentError) as error:
             raise HTTPException(400, str(error)) from error
         return {"conversation_id": conversation_id}
+
+    @router.get("/images/{image_id}")
+    def get_image(image_id: str):
+        data, media_type = _guard(agents.store.get_image, image_id)
+        return Response(content=data, media_type=media_type, headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+    # -- translation bots ------------------------------------------------------------------------
+
+    @router.get("/bots")
+    async def list_bots(project_id: Optional[str] = Query(None)):
+        can_generate = (await agents.image_editor()) is not None
+        return {
+            "bots": [bot.to_json() for bot in agents.bots.list(project_id)],
+            "presets": list(AVATAR_PRESETS),
+            "colors": list(AVATAR_COLORS),
+            "can_generate_avatar": can_generate,
+        }
+
+    @router.post("/bots")
+    def create_bot(body: BotBody):
+        return _guard(agents.bots.create, body).to_json()
+
+    @router.get("/bots/avatars/{image_id}")
+    def get_bot_avatar(image_id: str):
+        data, media_type = _guard(agents.bots.get_avatar, image_id)
+        return Response(content=data, media_type=media_type, headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+    @router.post("/bots/avatar/upload")
+    def upload_bot_avatar(body: AvatarUploadBody):
+        image_id = _guard(agents.bots.save_avatar_data_url, body.data_url)
+        return {"image_id": image_id, "url": f"/api/v1/agent/bots/avatars/{image_id}"}
+
+    @router.post("/bots/avatar/generate")
+    async def generate_bot_avatar(body: AvatarGenerateBody):
+        try:
+            image_id = await agents.bots.generate_avatar(body.prompt, body.bg)
+        except (ValueError, AgentError) as error:
+            raise HTTPException(400, str(error)) from error
+        return {"image_id": image_id, "url": f"/api/v1/agent/bots/avatars/{image_id}"}
+
+    @router.get("/bots/{bot_id}")
+    def get_bot(bot_id: str):
+        return _guard(agents.bots.get, bot_id).to_json()
+
+    @router.put("/bots/{bot_id}")
+    def update_bot(bot_id: str, body: BotBody):
+        return _guard(agents.bots.update, bot_id, body).to_json()
+
+    @router.delete("/bots/{bot_id}", status_code=204)
+    def delete_bot(bot_id: str):
+        _guard(agents.bots.delete, bot_id)
+
+    @router.post("/bots/{bot_id}/run")
+    async def run_bot(bot_id: str, project_id: Optional[str] = Query(None)):
+        return _guard(agents.bots.run_now, bot_id, project_id).to_json()
+
+    @router.post("/bots/{bot_id}/stop")
+    def stop_bot(bot_id: str):
+        agents.bots.stop(bot_id)
+        return _guard(agents.bots.get, bot_id).to_json()
+
+    @router.post("/bots/{bot_id}/reset")
+    def reset_bot(bot_id: str):
+        return _guard(agents.bots.reset_progress, bot_id).to_json()
+
+    @router.post("/bots/{bot_id}/needs-you/{item_id}/resolve")
+    def resolve_needs_you(bot_id: str, item_id: str, dismiss: bool = False):
+        return _guard(agents.bots.resolve_needs_you, bot_id, item_id, dismiss).to_json()
 
     @router.post("/conversations/{conversation_id}/stop", status_code=204)
     def stop(conversation_id: str):

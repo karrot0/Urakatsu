@@ -42,7 +42,13 @@ MIN_BUDGET = 1_000
 STUB_TOKENS = 200
 # Each message's role and framing.
 MESSAGE_OVERHEAD = 4
+# Estimated token cost of one vision image (matches ``local.IMAGE_RESERVE``).
+IMAGE_TOKENS = 1_600
+# Most images kept in one model request; older tool/user images are dropped first.
+MAX_IMAGES = 10
 OMITTED = "[Earlier messages in this conversation were left out to fit the model's context window.]\n\n"
+_TOOL_IMAGE_OMITTED = " [image omitted to fit context window; call view_page again if needed]"
+_USER_IMAGE_OMITTED = " [earlier attached image omitted to fit context window]"
 
 
 def estimate_tokens(text: str) -> int:
@@ -51,11 +57,20 @@ def estimate_tokens(text: str) -> int:
 
 def _cost(message: Message) -> int:
     calls = sum(estimate_tokens(call.name) + estimate_tokens(call.arguments_json()) for call in message.tool_calls)
-    return MESSAGE_OVERHEAD + estimate_tokens(message.content) + calls
+    return MESSAGE_OVERHEAD + estimate_tokens(message.content) + calls + len(message.images) * IMAGE_TOKENS
 
 
 def _cut(text: str, tokens: int) -> str:
     return text.encode("utf-8")[: max(tokens, 0) * 3].decode("utf-8", "ignore")
+
+
+def drop_images(message: Message) -> Message:
+    """Drops attached images from ``message`` with a note so the model knows they are not shown."""
+    if not message.images:
+        return message
+    note = _TOOL_IMAGE_OMITTED if message.role == "tool" else _USER_IMAGE_OMITTED
+    content = message.content + note if message.content else note.strip()
+    return dataclasses.replace(message, content=content, images=[])
 
 
 def shorten(message: Message, tokens: int) -> Message:
@@ -94,30 +109,56 @@ def fit(messages: list[Message], budget: int) -> list[Message]:
     otherwise a shortened copy (see the module docstring)."""
     costs = [_cost(m) for m in messages]
     total = sum(costs)
-    if total <= budget:
+    image_count = sum(len(m.images) for m in messages)
+    if total <= budget and image_count <= MAX_IMAGES:
         return messages
     out = list(messages)
 
     def replace(index: int, message: Message) -> None:
-        nonlocal total
+        nonlocal total, image_count
         cost = _cost(message)
         total += cost - costs[index]
+        image_count += len(message.images) - len(out[index].images)
         out[index], costs[index] = message, cost
 
     # The newest step's results: everything after the last assistant message.
     newest = next((i + 1 for i in range(len(out) - 1, -1, -1) if out[i].role == "assistant"), 0)
+    last_user = next((i for i in range(len(out) - 1, -1, -1) if out[i].role == "user"), -1)
+
+    # Cap total images across a long conversation: drop older tool images first, then older user images.
+    if image_count > MAX_IMAGES:
+        for index in range(newest):
+            if image_count <= MAX_IMAGES:
+                break
+            if out[index].role == "tool" and out[index].images:
+                replace(index, drop_images(out[index]))
+        for index in range(len(out)):
+            if image_count <= MAX_IMAGES:
+                break
+            if out[index].role == "user" and index != last_user and out[index].images:
+                replace(index, drop_images(out[index]))
+
     for index in range(newest):
         if total <= budget:
             return out
         if out[index].role == "tool":
-            replace(index, shorten(out[index], STUB_TOKENS))
+            replace(index, shorten(drop_images(out[index]), STUB_TOKENS))
 
     fresh = [i for i in range(newest, len(out)) if out[i].role == "tool"]
     if total > budget and fresh:
         others = total - sum(costs[i] for i in fresh)
         share = max((budget - others) // len(fresh) - MESSAGE_OVERHEAD, STUB_TOKENS)
         for index in fresh:
-            replace(index, shorten(out[index], share))
+            # Keep fresh tool images when text shortening is enough; only drop images if still over budget.
+            text_share = max(share - len(out[index].images) * IMAGE_TOKENS, STUB_TOKENS)
+            replace(index, shorten(out[index], text_share))
+
+    if total > budget:
+        for index in range(len(out)):
+            if total <= budget:
+                return out
+            if out[index].role == "user" and index != last_user and out[index].images:
+                replace(index, drop_images(out[index]))
 
     starts = [i for i, m in enumerate(out) if m.role == "user"]
     dropped = 0

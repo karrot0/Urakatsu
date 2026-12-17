@@ -18,7 +18,8 @@ from urakatsu.pipeline import knowledge
 from urakatsu.providers.translation.language import Language
 
 from .image_edit import QUALITIES, Box, edit_region
-from .tools import Tool, ToolContext, tool
+from .messages import MessageImage, data_url_from_bytes, encode_vision_image
+from .tools import Tool, ToolContext, ToolResult, tool
 
 STAGES = [s.value for s in Stage.all()]
 _PAGE_ID = {"type": "string", "description": "Page id; defaults to the page open in the editor."}
@@ -121,6 +122,94 @@ def get_page(context: ToolContext, args: dict[str, Any]) -> Any:
         "blocks": [_block(b) for b in page.blocks],
         "raster_layers": [{"id": r.id, "name": r.name, "kind": r.kind, "visible": r.visible} for r in page.raster_layers],
     }
+
+
+@tool(
+    "view_page",
+    "Look at a page's image so you can inspect the artwork, panels, characters, balloons, lettering, "
+    "typesetting fit, missed bubbles, sound effects, or inpainting quality by eye. "
+    "view: 'rendered' (default: the page as rendered right now with cleaned art, edits, and typeset translations), "
+    "'source' (the original scan with its original lettering), or 'cleaned' (the page art after cleanup/inpainting "
+    "and edits, without typeset text). "
+    "Pass region (in page pixels) or layer_ids to zoom in on part of the page at higher detail.",
+    {
+        "page_id": _PAGE_ID,
+        "view": {"type": "string", "enum": ["rendered", "source", "cleaned"]},
+        "region": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "width": {"type": "number"},
+                "height": {"type": "number"},
+            },
+            "required": ["x", "y", "width", "height"],
+            "additionalProperties": False,
+        },
+        "layer_ids": _LAYER_IDS,
+    },
+    available=lambda context: context.vision,
+)
+async def view_page(context: ToolContext, args: dict[str, Any]) -> Any:
+    from PIL import Image
+
+    if not context.vision:
+        raise ValueError("the selected model does not support vision; switch to a vision-capable model to view pages")
+    project, page_id = context.project(), context.page(args.get("page_id"))
+    page = context.workspace.page(project, page_id)
+    width, height = int(page.width), int(page.height)
+    view = str(args.get("view") or "rendered")
+
+    def load_image() -> Image.Image:
+        if view == "rendered":
+            return Image.open(io.BytesIO(context.workspace.render(project, page_id))).convert("RGB")
+        if view == "source":
+            return context.workspace.page_art(project, page_id, "source")
+        if view == "cleaned":
+            return context.workspace.page_art(project, page_id, "current")
+        raise ValueError(f"unknown view {view!r}; use rendered, source, or cleaned")
+
+    image = await asyncio.to_thread(load_image)
+    cropped_region: Optional[dict[str, int]] = None
+    if args.get("region") or args.get("layer_ids"):
+        left, top, right, bottom = _region_box(args, {b.layer_id: b for b in page.blocks})
+        if args.get("layer_ids") and not args.get("region"):
+            pad = max(round(max(right - left, bottom - top) * 0.2), 24)
+            left, top, right, bottom = left - pad, top - pad, right + pad, bottom + pad
+        left, top, right, bottom = max(left, 0), max(top, 0), min(right, image.width), min(bottom, image.height)
+        if right - left < 4 or bottom - top < 4:
+            raise ValueError(f"the region is outside the page or too small (the page is {width}x{height})")
+        image = image.crop((left, top, right, bottom))
+        cropped_region = {"x": left, "y": top, "width": right - left, "height": bottom - top}
+
+    label = f"Page {page.name} ({view})"
+    if cropped_region is not None:
+        label = f"Page {page.name} ({view}, {cropped_region['x']},{cropped_region['y']} {cropped_region['width']}x{cropped_region['height']})"
+
+    if context.save_image is not None:
+        attachment = await asyncio.to_thread(context.save_image, image, label)
+    else:
+        raw, sent_w, sent_h = await asyncio.to_thread(encode_vision_image, image)
+        attachment = MessageImage(
+            media_type="image/jpeg",
+            width=sent_w,
+            height=sent_h,
+            label=label,
+            data_url=data_url_from_bytes(raw),
+        )
+
+    payload: dict[str, Any] = {
+        "page_id": page_id,
+        "name": page.name,
+        "view": view,
+        "page": {"width": width, "height": height},
+        "sent": {"width": attachment.width, "height": attachment.height},
+    }
+    if cropped_region is not None:
+        payload["region"] = cropped_region
+    if attachment.id:
+        payload["image_id"] = attachment.id
+    return ToolResult(payload, [attachment])
 
 
 @tool(
@@ -414,8 +503,8 @@ def _region_box(args: dict[str, Any], blocks: dict[str, Any]) -> tuple[int, int,
 
 @tool(
     "edit_image",
-    "Redraw part of a page's art with an image model (the signed-in ChatGPT account's, else Nano Banana on Urakatsu "
-    "Cloud) and add the result as a new "
+    "Redraw part of a page's art with an image model (the signed-in ChatGPT account's, Nano Banana on Urakatsu "
+    "Cloud, or Antigravity's subscription image model) and add the result as a new "
     "'edit' raster layer above the art. For lettering typesetting cannot redo, above all sound effects: give the "
     "region in page pixels, or the layer_ids of text blocks whose frames cover it, and an instruction saying exactly "
     "what to change, e.g. \"Translate the sound effect ドドド into English as RUMBLE, hand-lettered in the same style, "
@@ -448,7 +537,9 @@ def _region_box(args: dict[str, Any], blocks: dict[str, Any]) -> tuple[int, int,
 async def edit_image(context: ToolContext, args: dict[str, Any]) -> Any:
     project, page_id = context.project(), context.page(args.get("page_id"))
     if context.image_editor is None:
-        raise ValueError("no image model is available; sign in with ChatGPT, or allow image generation on your Urakatsu Cloud key")
+        raise ValueError(
+            "no image model is available; sign in with ChatGPT, sign in with Antigravity, or allow image generation on your Urakatsu Cloud key"
+        )
     instruction = str(args["instruction"]).strip()
     if not instruction:
         raise ValueError("the instruction is empty")
@@ -719,6 +810,7 @@ APP_TOOLS: list[Tool] = [
     list_projects,
     get_project,
     get_page,
+    view_page,
     search_text,
     get_knowledge,
     save_knowledge,

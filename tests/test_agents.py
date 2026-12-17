@@ -1175,3 +1175,379 @@ def test_fill_region_runs_the_fill_model_on_a_mask_of_the_area(workspace, projec
 
     asyncio.run(scenario())
     assert "fill_region repaints part of a page" in get_agent("assistant").instructions(ToolContext(workspace))
+
+
+# -- vision ---------------------------------------------------------------------------------------
+
+
+def _png_data_url(width: int = 32, height: int = 24, color=(200, 120, 40)) -> str:
+    buffer = io.BytesIO()
+    Image.new("RGB", (width, height), color).save(buffer, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def test_view_page_tool_and_instructions(workspace, project, tmp_path):
+    project_id, page_id = project
+    store = ConversationStore(tmp_path)
+    agent = get_agent("assistant")
+    tools = agent.toolset()
+
+    # Non-vision model: view_page is hidden and instructions explain why.
+    blind = ToolContext(workspace, project_id, page_id, vision=False)
+    assert "view_page" not in [s.name for s in tools.specs(blind)]
+    assert "view_page is unavailable" in agent.instructions(blind)
+
+    # Vision model: view_page is offered and instructions tell the model it can see pages.
+    sighted = ToolContext(workspace, project_id, page_id, vision=True, save_image=store.save_image)
+    assert "view_page" in [s.name for s in tools.specs(sighted)]
+    assert "call view_page to inspect" in agent.instructions(sighted)
+
+    first = workspace.page(project_id, page_id).blocks[0].layer_id
+
+    async def scenario():
+        for view in ("rendered", "source", "cleaned"):
+            ok, text, images = await tools.execute(sighted, "view_page", {"view": view})
+            assert ok, text
+            data = json.loads(text)
+            assert data["page_id"] == page_id and data["view"] == view and data["image_id"]
+            assert len(images) == 1 and images[0].data_url.startswith("data:image/jpeg;base64,")
+            raw, media = store.get_image(data["image_id"])
+            assert media == "image/jpeg" and len(raw) > 0
+
+        # Cropping by layer_ids adds context margin around the block.
+        ok, text, images = await tools.execute(sighted, "view_page", {"layer_ids": [first]})
+        assert ok, text
+        crop = json.loads(text)
+        assert crop["region"]["width"] > 40 and crop["region"]["height"] > 20 and len(images) == 1
+
+        # Explicit region is respected verbatim (clamped to page bounds).
+        ok, text, images = await tools.execute(sighted, "view_page", {"region": {"x": 5, "y": 5, "width": 30, "height": 20}})
+        assert ok, text
+        assert json.loads(text)["region"] == {"x": 5, "y": 5, "width": 30, "height": 20} and len(images) == 1
+
+        # Out-of-bounds region fails cleanly.
+        ok, text, images = await tools.execute(sighted, "view_page", {"region": {"x": 5000, "y": 5000, "width": 10, "height": 10}})
+        assert not ok and "outside the page" in json.loads(text)["error"] and not images
+
+    asyncio.run(scenario())
+
+
+async def test_vision_turn_hydrates_images_and_keeps_saved_json_small(workspace, project):
+    from urakatsu.agents.backends.openai_chat import wire_messages as openai_wire
+
+    project_id, page_id = project
+    agents = AgentService(workspace)
+
+    class VisionBackend(ChatBackend):
+        vision = True
+
+        def __init__(self, steps, ref="grok:grok-4.7"):
+            self.steps = list(steps)
+            self.ref = ref
+            self.seen_messages = []
+            self.wire_payloads = []
+
+        async def stream(self, system, messages, tools):
+            self.seen_messages.append(messages)
+            self.wire_payloads.append(openai_wire(system, messages, vision=self.vision))
+            for event in self.steps.pop(0):
+                yield event
+
+    backend = VisionBackend([[call("view_page", {"view": "rendered"})], [TextDelta("The balloon fits.")]])
+
+    async def resolve(ref):
+        return backend
+
+    agents.models.backend = resolve
+    attachment = _png_data_url()
+    conversation_id = await agents.send(None, "Check this page", "grok:grok-4.7", project_id=project_id, page_id=page_id, images=[attachment])
+    events = [event async for event in agents.turns.events(conversation_id)]
+    assert events[-1] == {"type": "done", "status": "done"}
+    assert events[0]["type"] == "user" and len(events[0]["images"]) == 1
+
+    # Step 1 received the user's attached image; step 2 also received the view_page image after the tool result.
+    step1_user = backend.wire_payloads[0][1]
+    assert step1_user["role"] == "user" and any(part["type"] == "image_url" for part in step1_user["content"])
+    step2 = backend.wire_payloads[1]
+    assert [m["role"] for m in step2] == ["system", "user", "assistant", "tool", "user"]
+    assert any(part["type"] == "image_url" for part in step2[-1]["content"])
+
+    # Saved conversation JSON stores only image metadata (id, dimensions), never base64 data URLs.
+    raw_saved = agents.store._path(conversation_id).read_text(encoding="utf-8")
+    assert "data:image/" not in raw_saved
+    saved = agents.conversation(conversation_id)
+    assert len(saved["messages"][0]["images"]) == 1 and len(saved["messages"][2]["images"]) == 1
+
+
+async def test_vision_routes_and_non_vision_rejection(workspace, project):
+    project_id, page_id = project
+    app = build_app(workspace, UrakatsuServicer(workspace), serve_ui=False)
+    agents = app.state.agents
+    vision_backend = ScriptedBackend([[TextDelta("Looks good.")]], ref="grok:grok-4.7")
+    vision_backend.vision = True
+    text_backend = ScriptedBackend([[TextDelta("No eyes.")]], ref="deepseek:deepseek-chat")
+    text_backend.vision = False
+
+    async def resolve(ref):
+        return vision_backend if ref.startswith("grok:") else text_backend
+
+    agents.models.backend = resolve
+    attachment = _png_data_url()
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        # Non-vision model rejects attached images with HTTP 400.
+        bad = await client.post("/api/v1/agent/messages", json={"text": "look", "model": "deepseek:deepseek-chat", "images": [attachment]})
+        assert bad.status_code == 400 and "does not support vision" in bad.json()["detail"]
+
+        # Vision model accepts an image-only message (no text) and serves the stored image.
+        ok = await client.post(
+            "/api/v1/agent/messages",
+            json={"text": "", "model": "grok:grok-4.7", "project_id": project_id, "page_id": page_id, "images": [attachment]},
+        )
+        assert ok.status_code == 200
+        chat_id = ok.json()["conversation_id"]
+        async with client.stream("GET", f"/api/v1/agent/conversations/{chat_id}/events") as stream:
+            _ = await stream.aread()
+        chat = (await client.get(f"/api/v1/agent/conversations/{chat_id}")).json()
+        assert chat["title"] == "Image"
+        image_id = chat["messages"][0]["images"][0]["id"]
+        fetched = await client.get(f"/api/v1/agent/images/{image_id}")
+        assert fetched.status_code == 200 and fetched.headers["content-type"] == "image/jpeg"
+        assert len(fetched.content) > 0
+
+
+def test_wire_formats_encode_images_and_degrade_without_vision():
+    from urakatsu.agents.backends.anthropic import wire_messages as claude_wire
+    from urakatsu.agents.backends.openai_chat import wire_messages as openai_wire
+    from urakatsu.agents.chatgpt import wire_input as chatgpt_wire
+    from urakatsu.agents.messages import MessageImage
+
+    img = MessageImage(id="abc123", media_type="image/jpeg", width=10, height=10, label="Page 1 (rendered)", data_url="data:image/jpeg;base64,AAAA")
+    history = [
+        Message("user", "Look", images=[img]),
+        Message("assistant", "", [ToolCall("c1", "view_page", {})]),
+        Message("tool", '{"view": "rendered"}', tool_call_id="c1", name="view_page", images=[img]),
+    ]
+
+    # OpenAI / Grok: user image inline, tool image in a following user message.
+    oa_on = openai_wire("sys", history, vision=True)
+    assert [m["role"] for m in oa_on] == ["system", "user", "assistant", "tool", "user"]
+    assert oa_on[1]["content"][1] == {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}
+    assert oa_on[4]["content"][1] == {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}
+    oa_off = openai_wire("sys", history, vision=False)
+    assert [m["role"] for m in oa_off] == ["system", "user", "assistant", "tool"]
+    assert "does not support vision" in oa_off[1]["content"]
+
+    # Anthropic / Claude: image blocks in user message and inside tool_result.
+    cl_on = claude_wire(history, vision=True)
+    assert cl_on[0]["content"][1] == {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "AAAA"}}
+    assert cl_on[2]["content"][0]["content"][1]["type"] == "image"
+    cl_off = claude_wire(history, vision=False)
+    assert all(b["type"] != "image" for b in cl_off[0]["content"])
+    assert isinstance(cl_off[2]["content"][0]["content"], str)
+
+    # ChatGPT / Responses API: input_image in user message and function_call_output.
+    cg_on = chatgpt_wire("sys", history, [], lite=False, vision=True)
+    assert cg_on[1]["content"][1] == {"type": "input_image", "image_url": "data:image/jpeg;base64,AAAA"}
+    assert cg_on[3]["output"][1] == {"type": "input_image", "image_url": "data:image/jpeg;base64,AAAA"}
+    cg_off = chatgpt_wire("sys", history, [], lite=False, vision=False)
+    assert all(b["type"] != "input_image" for b in cg_off[1]["content"])
+    assert isinstance(cg_off[3]["output"], str)
+
+
+async def test_model_directory_propagates_vision_and_refreshes_legacy_cache(workspace, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        workspace,
+        "translation_models",
+        lambda: [
+            {"provider": "grok", "provider_name": "Grok", "model": "grok-4.7", "name": "Grok 4.7", "vision": True},
+            {"provider": "deepseek", "provider_name": "DeepSeek", "model": "deepseek-chat", "name": "DeepSeek Chat", "vision": False},
+        ],
+    )
+    workspace.config.providers = {"grok": {"api_key": "xai-k"}, "deepseek": {"api_key": "ds-k"}}
+    path = tmp_path / "models.json"
+    directory = ModelDirectory(workspace, ChatGptAuth(tmp_path / "none.json"), path)
+    models, stale = await directory.list()
+    by_id = {m.id: m for m in models}
+    assert not stale and by_id["grok:grok-4.7"].vision is True and by_id["deepseek:deepseek-chat"].vision is False
+
+    grok = await directory.backend("grok:grok-4.7")
+    deepseek = await directory.backend("deepseek:deepseek-chat")
+    assert grok.vision is True and deepseek.vision is False
+
+    # A pre-upgrade cache missing the ``vision`` field is marked stale so the UI refreshes it.
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    for entry in saved["models"]:
+        entry.pop("vision", None)
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    reloaded = ModelDirectory(workspace, ChatGptAuth(tmp_path / "none.json"), path)
+    _, stale = await reloaded.list()
+    assert stale is True
+
+
+def test_compaction_drops_older_images_before_dropping_turns():
+    from urakatsu.agents.compaction import IMAGE_TOKENS, MAX_IMAGES
+    from urakatsu.agents.messages import MessageImage
+
+    img = MessageImage(id="i1", media_type="image/jpeg", width=100, height=100, label="p")
+    # Exceeding MAX_IMAGES drops older tool images while keeping the newest ones.
+    history: list[Message] = [Message("user", "Inspect all pages")]
+    for i in range(MAX_IMAGES + 3):
+        history.append(Message("assistant", "", [ToolCall(f"c{i}", "view_page", {})]))
+        history.append(Message("tool", f'{{"page": {i}}}', tool_call_id=f"c{i}", name="view_page", images=[img]))
+    fitted = fit(history, budget=100_000)
+    assert sum(len(m.images) for m in fitted) <= MAX_IMAGES
+    assert fitted[-1].images == [img]  # newest tool image stays
+    assert fitted[2].images == [] and "view_page" in fitted[2].content  # oldest tool image was dropped with a note
+    assert history[2].images == [img]  # saved conversation untouched
+
+    # Tight budget also drops older tool images first while keeping the newest tool image.
+    tight = fit(
+        [
+            Message("user", "Check"),
+            Message("assistant", "", [ToolCall("c1", "view_page", {})]),
+            Message("tool", "old", tool_call_id="c1", name="view_page", images=[img]),
+            Message("assistant", "", [ToolCall("c2", "view_page", {})]),
+            Message("tool", "new", tool_call_id="c2", name="view_page", images=[img]),
+        ],
+        budget=IMAGE_TOKENS + 200,
+    )
+    assert tight[2].images == [] and tight[4].images == [img]
+
+
+# -- translation bots -----------------------------------------------------------------------------
+
+
+def test_bot_schedule_next_after():
+    from urakatsu.agents.bots import BotSchedule
+
+    now = 1_700_000_000.0
+    assert BotSchedule(frequency="manual").next_after(now) is None
+    assert BotSchedule(frequency="interval", interval_minutes=30).next_after(now) == now + 1800.0
+    daily = BotSchedule(frequency="daily", time="01:00").next_after(now)
+    assert daily is not None and daily > now
+    weekly = BotSchedule(frequency="weekly", time="02:30", days=[0, 3]).next_after(now)
+    assert weekly is not None and weekly > now
+
+
+async def test_bot_runs_pipeline_logs_home_chat_and_raises_needs_you(workspace, project):
+    from urakatsu.agents.bots import BotAvatar, BotBody, BotSchedule, BotSettings
+
+    project_id, page_id = project
+    agents = AgentService(workspace)
+    backend = ScriptedBackend([[TextDelta("Reviewed Chapter 1 — all bubbles fit.")]], ref="grok:grok-4.7")
+    backend.vision = True
+
+    async def resolve(ref):
+        return backend
+
+    agents.models.backend = resolve
+
+    bot = agents.bots.create(
+        BotBody(
+            name="Chapter Translator",
+            project_id=project_id,
+            avatar=BotAvatar(kind="preset", preset="octopus", bg="#bae6fd"),
+            schedule=BotSchedule(frequency="interval", interval_minutes=60),
+            settings=BotSettings(
+                mode="pipeline_and_review",
+                model="grok:grok-4.7",
+                review_gate="always",
+                instructions="Keep honorifics intact.",
+            ),
+        )
+    )
+    assert bot.home_conversation_id is not None
+    assert agents.conversation(bot.home_conversation_id)["title"] == "Home Chat"
+
+    agents.bots.run_now(bot.id, project_id)
+    task = agents.bots._tasks.get(bot.id)
+    if task is not None:
+        await task
+
+    updated = agents.bots.get(bot.id)
+    assert updated.status == "idle"
+    assert len(updated.completed_chapters) == 1
+    assert updated.runs and updated.runs[0].status == "completed" and updated.runs[0].pages == 1
+    assert updated.open_needs_you() == 1
+    # Bot persona and custom instructions were injected into the Home Chat agent step.
+    assert "Chapter Translator" in backend.seen[0][0] and "Keep honorifics intact." in backend.seen[0][0]
+
+    # Resolving the Needs You item clears the badge; resetting clears completed chapters.
+    item_id = updated.needs_you[0].id
+    assert agents.bots.resolve_needs_you(bot.id, item_id).open_needs_you() == 0
+    assert agents.bots.reset_progress(bot.id).completed_chapters == []
+    await agents.close()
+
+
+async def test_bot_routes_crud_and_avatar_upload_and_generate(workspace, project):
+    project_id, _ = project
+    app = build_app(workspace, UrakatsuServicer(workspace), serve_ui=False)
+    agents = app.state.agents
+
+    class FakeEditor(ImageEditor):
+        name = "Fake"
+
+        def __init__(self):
+            self.prompts = []
+
+        async def edit(self, image, prompt, size, quality="auto"):
+            self.prompts.append(prompt)
+            return Image.new("RGB", size, (240, 150, 140))
+
+    editor = FakeEditor()
+
+    async def get_editor():
+        return editor
+
+    agents.image_editor = get_editor
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        listed = (await client.get("/api/v1/agent/bots", params={"project_id": project_id})).json()
+        assert listed["bots"] == [] and "octopus" in listed["presets"] and listed["can_generate_avatar"] is True
+
+        # Upload custom avatar
+        up = (await client.post("/api/v1/agent/bots/avatar/upload", json={"data_url": _png_data_url(48, 32)})).json()
+        fetched = await client.get(up["url"])
+        assert fetched.status_code == 200 and fetched.headers["content-type"] == "image/png"
+
+        # Generate stylized avatar via image editor
+        gen = (await client.post("/api/v1/agent/bots/avatar/generate", json={"prompt": "sleepy fox with manga pen", "bg": "#ddd6fe"})).json()
+        assert gen["image_id"] and "kawaii chibi mascot" in editor.prompts[0]
+        assert (await client.get(gen["url"])).status_code == 200
+
+        # Create, update, and delete bot
+        created = (
+            await client.post(
+                "/api/v1/agent/bots",
+                json={
+                    "name": "Night Owl",
+                    "enabled": True,
+                    "project_id": project_id,
+                    "avatar": {"kind": "custom", "preset": "octopus", "bg": "#ddd6fe", "image_id": gen["image_id"]},
+                    "schedule": {"frequency": "daily", "interval_minutes": 120, "time": "02:00", "days": [0, 1, 2, 3, 4, 5, 6]},
+                    "settings": {"mode": "pipeline", "stages": ["detection", "ocr", "translation", "inpainting"]},
+                },
+            )
+        ).json()
+        assert created["name"] == "Night Owl" and created["home_conversation_id"]
+        bot_id = created["id"]
+
+        updated = (
+            await client.put(
+                f"/api/v1/agent/bots/{bot_id}",
+                json={
+                    "name": "Night Owl v2",
+                    "enabled": False,
+                    "project_id": project_id,
+                    "avatar": created["avatar"],
+                    "schedule": created["schedule"],
+                    "settings": created["settings"],
+                },
+            )
+        ).json()
+        assert updated["name"] == "Night Owl v2" and updated["enabled"] is False and updated["next_run"] is None
+
+        deleted = await client.delete(f"/api/v1/agent/bots/{bot_id}")
+        assert deleted.status_code == 204
+    await agents.close()

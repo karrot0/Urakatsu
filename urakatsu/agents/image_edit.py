@@ -27,9 +27,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
 import math
+import re
+import time
+import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 import httpx
@@ -48,12 +53,15 @@ IMAGE_MODEL = "gpt-image-2"
 SIZES = ((1024, 1024), (1536, 1024), (1024, 1536))
 QUALITIES = ("auto", "low", "medium", "high")
 EDIT_TIMEOUT = httpx.Timeout(30.0, read=300.0)
+ANTIGRAVITY_TIMEOUT = 180.0
 # Inputs are scaled down to this on the long side; the model works at ``SIZES`` anyway.
 MAX_INPUT_SIDE = 2048
 # Context around a region: this share of its longer side on every side, at least ``MIN_MARGIN``.
 CONTEXT_MARGIN = 0.35
 MIN_MARGIN = 32
 RETRY_DELAY = 2.0
+_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+_IMAGE_PATH_RE = re.compile(r"(/[^\s`\"'<>()\[\]]+\.(?:png|jpe?g|webp))", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -76,13 +84,20 @@ class Box:
 
 
 class ImageEditor(ABC):
-    """An image model that redraws an image from an instruction."""
+    """An image model that redraws or generates an image from an instruction."""
 
     name: str = ""
 
     @abstractmethod
     async def edit(self, image: Image.Image, prompt: str, size: tuple[int, int], quality: str = "auto") -> Image.Image:
         """``image`` redrawn per ``prompt`` at ``size`` (one of ``SIZES``)."""
+
+    async def generate(self, prompt: str, size: tuple[int, int], quality: str = "auto", bg: str = "#bae6fd") -> Image.Image:
+        """Generates a fresh image from ``prompt``; defaults to editing a solid ``bg`` canvas."""
+        clean = bg.lstrip("#")
+        rgb = (int(clean[0:2], 16), int(clean[2:4], 16), int(clean[4:6], 16)) if len(clean) == 6 else (186, 230, 253)
+        canvas = Image.new("RGB", size, rgb)
+        return await self.edit(canvas, prompt, size, quality)
 
 
 class ChatGptImageEditor(ImageEditor):
@@ -164,6 +179,148 @@ class UrakatsuCloudImageEditor(ImageEditor):
         finally:
             provider.unload()
         return result.convert("RGB").resize(size, Image.Resampling.LANCZOS)
+
+
+def _aspect_label(size: tuple[int, int]) -> str:
+    w, h = size
+    g = math.gcd(w, h) or 1
+    return f"{w // g}:{h // g}"
+
+
+def _extract_image_path(text: str, conversation_id: str, brain_root: Path, since: float) -> Optional[Path]:
+    """Finds the generated image path from ``agy``'s response text, falling back to its brain folder."""
+    for match in reversed(_IMAGE_PATH_RE.findall(text or "")):
+        candidate = Path(match.rstrip(".,;:!?"))
+        if candidate.is_file():
+            return candidate
+    if conversation_id:
+        folder = brain_root / conversation_id
+        if folder.is_dir():
+            files = [
+                p
+                for p in folder.iterdir()
+                if p.is_file() and p.suffix.lower() in _IMAGE_SUFFIXES and p.stat().st_mtime >= since - 2.0
+            ]
+            if files:
+                return max(files, key=lambda p: p.stat().st_mtime)
+    return None
+
+
+class AntigravityImageEditor(ImageEditor):
+    """Image generation and editing via the signed-in Antigravity CLI (``agy``) subscription."""
+
+    name = "Antigravity"
+
+    def __init__(
+        self,
+        command: tuple[str, ...] = ("agy",),
+        brain_root: Optional[Path] = None,
+        timeout: float = ANTIGRAVITY_TIMEOUT,
+    ):
+        self.command = command
+        self.brain_root = brain_root or (Path.home() / ".gemini" / "antigravity-cli" / "brain")
+        self.timeout = timeout
+
+    async def generate(self, prompt: str, size: tuple[int, int], quality: str = "auto", bg: str = "#bae6fd") -> Image.Image:
+        aspect = _aspect_label(size)
+        instruction = (
+            f"Generate a {aspect} image using your image generation tool.\n\n"
+            f"Prompt: {prompt}\n\n"
+            "Do not inspect project files or run shell commands. Reply ONLY with the absolute file path of the generated image."
+        )
+        return await self._run(instruction, size)
+
+    async def edit(self, image: Image.Image, prompt: str, size: tuple[int, int], quality: str = "auto") -> Image.Image:
+        from .cli_agents import scratch_dir
+
+        work = scratch_dir()
+        temp_path = work / f"agy-edit-{uuid.uuid4().hex[:12]}.png"
+        temp_path.write_bytes(_png(image))
+        try:
+            aspect = _aspect_label(size)
+            instruction = (
+                f"Edit the reference image at {temp_path} using your image generation tool (pass {temp_path} as the reference image) "
+                f"at {aspect} aspect ratio.\n\n"
+                f"Instruction: {prompt}\n\n"
+                "Do not inspect other files or run shell commands. Reply ONLY with the absolute file path of the generated image."
+            )
+            return await self._run(instruction, size)
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    async def _run(self, prompt: str, size: tuple[int, int]) -> Image.Image:
+        from .cli_agents import scratch_dir
+
+        started = time.time()
+        argv = [
+            *self.command,
+            "--output-format",
+            "stream-json",
+            "--effort",
+            "low",
+            "--disable-slash-commands",
+            f"--print-timeout={int(self.timeout)}s",
+            f"--print={prompt}",
+        ]
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=str(scratch_dir()),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except OSError as error:
+            raise AgentError(f"could not start Antigravity CLI (agy): {error}") from error
+        try:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(process.communicate(), timeout=self.timeout + 15.0)
+        except asyncio.TimeoutError as error:
+            process.kill()
+            await process.communicate()
+            raise AgentError("Antigravity image generation timed out", transient=True) from error
+
+        stdout = stdout_bytes.decode("utf-8", "replace")
+        stderr = stderr_bytes.decode("utf-8", "replace").strip()
+        conversation_id = ""
+        response_parts: list[str] = []
+        result_text = ""
+        result_status = ""
+        result_error = ""
+        for line in stdout.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("conversation_id") and not conversation_id:
+                conversation_id = str(event["conversation_id"])
+            if event.get("event") == "step_update":
+                delta = (event.get("step_update") or {}).get("text_delta")
+                if isinstance(delta, str):
+                    response_parts.append(delta)
+            elif event.get("event") == "result":
+                payload = event.get("result") or {}
+                conversation_id = str(payload.get("conversation_id") or conversation_id)
+                result_status = str(payload.get("status") or "")
+                result_text = str(payload.get("response") or "")
+                result_error = str(payload.get("error") or "")
+
+        if process.returncode != 0 or (result_status and result_status != "SUCCESS"):
+            detail = result_error or stderr or result_text.strip() or f"exit code {process.returncode}"
+            raise AgentError(f"Antigravity image generation failed: {detail[:300]}")
+
+        combined = result_text or "".join(response_parts)
+        image_path = _extract_image_path(combined, conversation_id, self.brain_root, started)
+        if image_path is None:
+            raise AgentError("Antigravity returned no generated image file")
+        try:
+            loaded = Image.open(image_path)
+            loaded.load()
+        except Exception as error:
+            raise AgentError(f"could not read image generated by Antigravity: {error}") from error
+        rgb = loaded.convert("RGB")
+        return rgb if rgb.size == size else rgb.resize(size, Image.Resampling.LANCZOS)
 
 
 def _png(image: Image.Image) -> bytes:
