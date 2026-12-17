@@ -5,11 +5,11 @@
 import { NumberField as NumberFieldPrimitive } from "@base-ui/react/number-field";
 import { cn } from "cn";
 import { Check, Minus, Plus } from "lucide-react";
-import { useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { HexColorPicker } from "react-colorful";
 
 import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "./ui/context-menu";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from "./ui/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "./ui/dropdown-menu";
 import { Input } from "./ui/input";
 import { Popover as PopoverRoot, PopoverContent, PopoverTrigger } from "./ui/popover";
 import { Select as SelectRoot, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "./ui/select";
@@ -303,6 +303,8 @@ export interface MenuAction {
   onSelect: () => void;
   danger?: boolean;
   disabled?: boolean;
+  /** Draws a divider immediately above this item. */
+  separator?: boolean;
 }
 
 export function ActionMenu({ trigger, actions, align = "end" }: { trigger: ReactElement; actions: MenuAction[]; align?: "start" | "center" | "end" }) {
@@ -311,9 +313,12 @@ export function ActionMenu({ trigger, actions, align = "end" }: { trigger: React
       <DropdownMenuTrigger render={trigger} />
       <DropdownMenuContent align={align}>
         {actions.map((action, index) => (
-          <DropdownMenuItem key={index} variant={action.danger ? "destructive" : "default"} disabled={action.disabled} onClick={action.onSelect}>
-            {action.label}
-          </DropdownMenuItem>
+          <Fragment key={index}>
+            {action.separator && <DropdownMenuSeparator />}
+            <DropdownMenuItem variant={action.danger ? "destructive" : "default"} disabled={action.disabled} onClick={action.onSelect}>
+              {action.label}
+            </DropdownMenuItem>
+          </Fragment>
         ))}
       </DropdownMenuContent>
     </DropdownMenu>

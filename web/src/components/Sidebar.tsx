@@ -54,6 +54,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "cn";
 import { assetHref, assetVersion, describeError, exportChapters, exportPage, exportPagePsd, IMAGE_FORMATS, saveBlob, type ChapterFormat, type ImageFormat } from "../api/client";
 import { PAGE_ACCEPT } from "../api/imports";
+import { exportScript, SCRIPT_FORMATS, type ScriptFormat } from "../api/scripts";
 import { chapterNumber, sources, type LinkView, type LinkedChapter } from "../api/sources";
 import type { Page, Project } from "../gen/urakatsu/v1/urakatsu_pb";
 import { STAGES, chapterOf, pageComplete, selectedChapters, selectedPages, stageDone, useWorkspaceGetter, useWorkspacePick, type ChapterLayout, type Workspace } from "../state/workspace";
@@ -61,9 +62,10 @@ import { AutomationsButton } from "./Automations";
 import { confirm } from "./ConfirmDialog";
 import { KomgaButton } from "./Komga";
 import { MemoryMeter } from "./MemoryMeter";
-import { ActionMenu, ContextActions, Tooltip } from "./primitives";
+import { ActionMenu, ContextActions, Tooltip, type MenuAction } from "./primitives";
 import { KnowledgeButton } from "./Knowledge";
 import { ProjectFormatButton } from "./ProjectFormat";
+import { openScriptDialog, ScriptButton } from "./ScriptDialog";
 import { swapSources } from "./swapSource";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { TitleBarInset } from "./WindowControls";
@@ -403,6 +405,7 @@ export function Sidebar() {
               {showRemote ? <Eye size={14} /> : <EyeOff size={14} />}
             </Button>
           )}
+          <ScriptButton />
           <Button variant="ghost" size="icon-xs" title="New chapter" aria-label="New chapter" disabled={busy} onClick={() => void createChapter()}>
             <Plus size={14} />
           </Button>
@@ -840,6 +843,18 @@ function ChapterItem({
       setExporting(undefined);
     }
   };
+  const exportScriptAs = async (format: ScriptFormat) => {
+    if (!ws.project) return;
+    setExporting(format);
+    try {
+      const { blob, filename } = await exportScript(ws.project.id, { format, chapterIds: group });
+      saveBlob(blob, filename);
+    } catch (error) {
+      ws.reportError(describeError(error));
+    } finally {
+      setExporting(undefined);
+    }
+  };
 
   const remove = async () => {
     const count = items.length;
@@ -911,7 +926,13 @@ function ChapterItem({
                     {exporting ? <LoaderCircle size={14} className="animate-spin motion-reduce:animate-none" /> : <FileDown size={14} />}
                   </Button>
                 }
-                actions={exportActions(webtoon, group.length, (format, image) => void exportAs(format, image))}
+                actions={exportActions(
+                  webtoon,
+                  group.length,
+                  (format, image) => void exportAs(format, image),
+                  (format) => void exportScriptAs(format),
+                  () => openScriptDialog({ tab: "import", chapterId: group.length === 1 ? group[0] : undefined }),
+                )}
               />
             )}
             {webtoon && items.length > 0 && (
@@ -1026,7 +1047,13 @@ function ChapterRowView({
 
 
 /** The export formats for one chapter or several (several save as one ZIP of them). */
-function exportActions(webtoon: boolean, count: number, exportAs: (format: ChapterFormat, image?: ImageFormat) => void) {
+function exportActions(
+  webtoon: boolean,
+  count: number,
+  exportAs: (format: ChapterFormat, image?: ImageFormat) => void,
+  exportScriptAs: (format: ScriptFormat) => void,
+  onImportScript: () => void,
+): MenuAction[] {
   const several = count > 1;
   return [
     { label: several ? `${count} comic books (.cbz) in a .zip` : "Comic book (.cbz)", onSelect: () => exportAs("cbz") },
@@ -1037,6 +1064,12 @@ function exportActions(webtoon: boolean, count: number, exportAs: (format: Chapt
     })),
     ...(webtoon ? [{ label: several ? `${count} long strips (.png) in a .zip` : "Long strip (.png)", onSelect: () => exportAs("strip") }] : []),
     { label: "Photoshop layers (.psd in a .zip)", onSelect: () => exportAs("psd") },
+    ...(Object.keys(SCRIPT_FORMATS) as ScriptFormat[]).map((format, index) => ({
+      label: `Script · ${SCRIPT_FORMATS[format].shortLabel}`,
+      separator: index === 0,
+      onSelect: () => exportScriptAs(format),
+    })),
+    { label: "Import proofread script…", onSelect: onImportScript },
   ];
 }
 
@@ -1058,6 +1091,17 @@ function SelectionBar() {
     setExporting(true);
     try {
       const { blob, filename } = await exportChapters(ws.project!.id, chapters.map((c) => c.id), format, image);
+      saveBlob(blob, filename);
+    } catch (error) {
+      ws.reportError(describeError(error));
+    } finally {
+      setExporting(false);
+    }
+  };
+  const exportScriptAs = async (format: ScriptFormat) => {
+    setExporting(true);
+    try {
+      const { blob, filename } = await exportScript(ws.project!.id, { format, chapterIds: chapters.map((c) => c.id) });
       saveBlob(blob, filename);
     } catch (error) {
       ws.reportError(describeError(error));
@@ -1106,7 +1150,13 @@ function SelectionBar() {
               {exporting ? <LoaderCircle size={14} className="animate-spin motion-reduce:animate-none" /> : <FileDown size={14} />}
             </Button>
           }
-          actions={exportActions(ws.project?.format?.kind === "webtoon", chapters.length, (format, image) => void exportAs(format, image))}
+          actions={exportActions(
+            ws.project?.format?.kind === "webtoon",
+            chapters.length,
+            (format, image) => void exportAs(format, image),
+            (format) => void exportScriptAs(format),
+            () => openScriptDialog({ tab: "import", chapterId: chapters.length === 1 ? chapters[0].id : undefined }),
+          )}
         />
       )}
       {!chapters.length && pages.length > 1 && (

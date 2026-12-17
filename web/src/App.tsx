@@ -8,6 +8,7 @@ import { Canvas } from "./components/Canvas";
 import { ModelsPage } from "./components/ModelsPage";
 import { CommandBar } from "./components/CommandBar";
 import { ConfirmHost } from "./components/ConfirmDialog";
+import { ScriptDialogHost } from "./components/ScriptDialog";
 import { TooltipProvider } from "./components/primitives";
 import { RightPanel } from "./components/RightPanel";
 import { SettingsPage } from "./components/SettingsPage";
@@ -43,6 +44,7 @@ export function App() {
       )}
       {features.updates && <UpdatePopup />}
       <ConfirmHost />
+      <ScriptDialogHost />
       {ws.browser && <BrowserPanel key={`${ws.browser.system}:${ws.browser.url}`} />}
       <WindowControls />
       {ws.error && (
