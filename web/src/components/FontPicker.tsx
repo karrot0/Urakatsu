@@ -155,13 +155,13 @@ export function FontPicker({
                 aria-label={`${isPinned ? "Unpin" : "Pin"} ${family}`}
                 title={isPinned ? "Unpin" : "Pin to the top of the list"}
                 className={cn(
-                  "absolute top-[3px] right-1 inline-flex size-6 cursor-pointer items-center justify-center rounded-control outline-none hover:bg-hover focus-visible:opacity-100 focus-visible:shadow-focus",
-                  isPinned ? "text-brand" : "text-icon-2 opacity-0 group-hover:opacity-100 pointer-coarse:opacity-100",
+                  "absolute top-[3px] right-1 inline-flex size-6 cursor-pointer items-center justify-center rounded-control outline-none text-icon-2 hover:bg-hover focus-visible:opacity-100 focus-visible:shadow-focus",
+                  !isPinned && "opacity-0 group-hover:opacity-100 pointer-coarse:opacity-100",
                 )}
                 onClick={() => togglePin(family)}
               >
                 {isPinned ? <PinOff size={14} className="hidden group-hover:block" /> : null}
-                <Pin size={14} className={cn(isPinned && "fill-current group-hover:hidden")} />
+                <Pin size={14} className={cn(isPinned && "group-hover:hidden")} />
               </button>
             </div>
           );
