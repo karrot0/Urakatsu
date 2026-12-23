@@ -1,3 +1,29 @@
+## [0.3.0](https://github.com/karrot0/Urakatsu/compare/v0.2.1..v0.3.0) - 2026-12-23
+
+### ⛰️  Features
+
+- *(agents)* Run the assistant on a Muse Code subscription - ([fd7d00f](https://github.com/karrot0/Urakatsu/commit/fd7d00fa222d4ccb7704779e5c13962a47d339a6))
+- *(editor)* Pin fonts to the top of the font list - ([3fb5f16](https://github.com/karrot0/Urakatsu/commit/3fb5f16e1602d18e565c2988ce4e1a0844ba865f))
+- *(editor)* Fit to bubble, warp text, free transform and clone stamp - ([c906ba2](https://github.com/karrot0/Urakatsu/commit/c906ba214b80ba6180d8129cf89991b4ce0a958e))
+- *(scripts)* Add proofreader script round-trip (.docx, LabelPlus .txt, .json) - ([5f2880f](https://github.com/karrot0/Urakatsu/commit/5f2880f8c77040f50bb10d1416cb2dc9da1642b6))
+- *(webtoon)* Stitched previews, visual cut adjustment, and atomic auto-stitching - ([16e6c51](https://github.com/karrot0/Urakatsu/commit/16e6c51e681ba02d87e269959b0a939f38c4a291))
+
+### 🐛 Bug Fixes
+
+- *(activity)* Finish the rest of a run after retrying a failed page - ([b612ebe](https://github.com/karrot0/Urakatsu/commit/b612ebe9e039e686fbd76c7cb095cca067aa8031))
+- *(remote)* Free a failed attempt's memory before the worker retries - ([cae136a](https://github.com/karrot0/Urakatsu/commit/cae136ad8fb0e1591dc4fd7945599f8a43bc0194))
+- *(scripts)* Keep ProjectHead uncluttered and show full Script export menu - ([2ba4423](https://github.com/karrot0/Urakatsu/commit/2ba44238b1e0caa612fc6bd6f1bac638ddbaa6dd))
+
+### 💼 Other
+
+- Merge branch 'karrot0/investigation-redesign-proposal' - ([a74f8e4](https://github.com/karrot0/Urakatsu/commit/a74f8e4f814eb1e19c4a77782ef747acc552a27f))
+- Merge branch 'karrot0/proofreader-script-roundtrip-docx' - ([0d88465](https://github.com/karrot0/Urakatsu/commit/0d8846558a38b3163e4fbf40285e52c9c450b3b7))
+
+### 🎨 Styling
+
+- *(editor)* Draw the font pin as an outline icon like the others - ([f781262](https://github.com/karrot0/Urakatsu/commit/f781262e5f35f7b59864523496cef0df3e5416fb))
+
+
 ## [0.2.1](https://github.com/karrot0/Urakatsu/compare/v0.2.0..v0.2.1) - 2026-12-17
 
 ### 🐛 Bug Fixes
