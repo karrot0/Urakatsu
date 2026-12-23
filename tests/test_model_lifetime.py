@@ -2,6 +2,7 @@
 with Urakatsu."""
 
 import asyncio
+import concurrent.futures
 import gc
 import os
 import subprocess
@@ -260,6 +261,14 @@ async def test_the_worker_retry_starts_clean(monkeypatch):
     monkeypatch.setattr(worker_module, "release_memory", lambda: (released.append(True), real()))
     pinned = []
     attempts = []
+    set_exception = concurrent.futures.Future.set_exception
+
+    def slow_to_let_go(self, error):
+        # The pool's thread holds an error it raised a little longer than the loop needs to go on.
+        set_exception(self, error)
+        time.sleep(0.05)
+
+    monkeypatch.setattr(concurrent.futures.Future, "set_exception", slow_to_let_go)
 
     def inference():
         if not attempts:

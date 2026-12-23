@@ -98,6 +98,7 @@ JOB_TTL = 600.0
 UPLOAD = "upload:"
 UPLOAD_LIMIT = 8 * 2**30
 DIGEST = re.compile(r"[0-9a-f]{64}")
+_OUT_OF_MEMORY = object()
 
 
 class LoadRequest(BaseModel):
@@ -390,18 +391,26 @@ class Worker:
         async with self.lane:
             if self.models.get(model.id) is not model or model.state != "ready":
                 raise ModelUnloaded(f"{model.provider.id} was unloaded before the job ran")
-            try:
-                return await asyncio.to_thread(function, *args)
-            except Exception as error:
-                if not is_out_of_memory(error):
-                    raise
-                log.warning("retrying %s after memory pressure: %s", model.provider.id, str(error))
-                for other in self.models.values():
-                    if other is not model and other.state == "ready":
-                        other.provider.unload()
-                        other.state = "failed"  # the client's next call loads it again
-                        other.failure = {"error": "unloaded to free memory", "kind": "load"}
-            # Outside the ``except``: while it runs, the exception holds the failed attempt's tensors.
+
+            def attempt() -> Any:
+                # The exception holds the failed attempt's tensors, so it ends here: raised to the event
+                # loop, the pool's thread could still hold it while the memory is released below.
+                try:
+                    return function(*args)
+                except Exception as error:
+                    if not is_out_of_memory(error):
+                        raise
+                    log.warning("retrying %s after memory pressure: %s", model.provider.id, str(error))
+                    return _OUT_OF_MEMORY
+
+            result = await asyncio.to_thread(attempt)
+            if result is not _OUT_OF_MEMORY:
+                return result
+            for other in self.models.values():
+                if other is not model and other.state == "ready":
+                    other.provider.unload()
+                    other.state = "failed"  # the client's next call loads it again
+                    other.failure = {"error": "unloaded to free memory", "kind": "load"}
             release_memory()
             return await asyncio.to_thread(function, *args)
 
