@@ -110,6 +110,10 @@ export interface JobState {
   message?: string;
   /** Live diffusion previews, the newest per crop, until their page's stage finishes. */
   previews?: StepPreview[];
+  /** The latest run was a Redo; Continue finishes it the same way. */
+  force?: boolean;
+  /** The run was of a painted mask, which is not kept, so it cannot be continued. */
+  masked?: boolean;
 }
 
 export interface StepPreview {
@@ -155,6 +159,8 @@ export interface RunOptions {
   pageIds?: string[];
   /** Redo: stages run on pages that already have their results; what the user edited is kept. */
   force?: boolean;
+  /** Continue: `pageIds` are what the run in the Activity tab left undone. */
+  resume?: boolean;
 }
 
 export interface BlockPatch {
@@ -929,12 +935,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
                 ? chapterPages
                 : []);
       if (options.scope !== "page" && options.scope !== "project" && pageIds.length === 0) return false;
-      // A redo adds to the run it was started from, so the Activity trace keeps that run in one place.
-      const earlier = options.force ? jobRef.current : undefined;
+      // A redo or Continue adds to the run it was started from, so the Activity trace keeps that run in one place.
+      const earlier = options.force || options.resume ? jobRef.current : undefined;
       const base = { completed: earlier?.completed ?? 0, total: earlier?.total ?? 0 };
       const job: JobState = earlier
         ? { ...earlier, id: "", status: "running", events: [...earlier.events], current: undefined, message: undefined }
-        : { id: "", status: "running", events: [], completed: 0, total: 0 };
+        : { id: "", status: "running", events: [], completed: 0, total: 0, masked: !!options.mask };
+      job.force = options.force ?? false;
       jobRef.current = job;
       setState((s) => ({ ...s, job: { ...job, events: [...job.events] } }));
       try {
@@ -955,6 +962,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           }
           if (event.pageId && event.kind !== "loading" && event.kind !== "running") clearPreviews(job, event.pageId);
           job.events.push(event);
+          // A redo comes on top of the earlier total; Continue is the last part of it.
+          if (options.resume && event.kind === "started") base.completed = base.total = Math.max(0, base.total - event.total);
           if (event.total) job.total = base.total + event.total;
           if (event.completed) job.completed = base.completed + event.completed;
           if (event.kind === "loading" || event.kind === "running") {

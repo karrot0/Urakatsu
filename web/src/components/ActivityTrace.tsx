@@ -7,12 +7,15 @@
 // any settled step redoes that one stage on that page, skipped or not. Stages replace their own
 // results there and keep what the user edited.
 //
+// A run ends at its first failure. Continue, or the circle on the failed step, then runs whatever
+// the run left undone, the failed step first; pages it finished are not run again.
+//
 // While a run goes, Next on a page (or the circle on one of its steps) puts it first
 // (urakatsu/pipeline/scheduler.py): it runs as soon as the running stage finishes, redone when
 // it had run, and then the run goes on where it was. A "requeued" event sets its steps back to
 // queued; pages waiting their turn this way carry a Next badge, numbered in the order asked.
 
-import { ChevronRight, CircleCheck, CircleDashed, CircleMinus, CircleX, ListStart, LoaderCircle, RotateCw } from "lucide-react";
+import { ChevronRight, CircleCheck, CircleDashed, CircleMinus, CircleX, ListStart, LoaderCircle, Play, RotateCw } from "lucide-react";
 import { useMemo, useState } from "react";
 import { cn } from "cn";
 
@@ -25,7 +28,7 @@ import { Button } from "@/components/ui/button";
 type StepState = "queued" | "loading" | "running" | "finished" | "skipped" | "failed";
 type Step = { state: StepState; model?: string; ms?: number; message?: string };
 /** `next`: pages put first (Next) that have not started yet, in the order asked. */
-type Trace = { pages: string[]; stages: string[]; planned: string[]; steps: Map<string, Step>; next: string[]; elapsedMs?: number };
+type Trace = { pages: string[]; stages: string[]; planned: string[]; plannedPages: Set<string>; steps: Map<string, Step>; next: string[]; elapsedMs?: number };
 
 const STEP_STATES = new Set<string>(["loading", "running", "finished", "skipped", "failed"]);
 const key = (page: string, stage: string) => `${page}\u0000${stage}`;
@@ -34,6 +37,18 @@ const doneBefore = (step: Step) => step.state === "skipped" && step.message === 
 const isActive = (step: Step) => step.state === "loading" || step.state === "running";
 /** Ran, or was settled, in this run: running it again is a Redo. */
 const settled = (step: Step) => step.state === "finished" || step.state === "skipped" || step.state === "failed";
+
+/** The pages with stages the run was to do and did not: failed, cut off, or never started. */
+function unfinishedPages(trace: Trace): string[] {
+  return trace.pages.filter((page) =>
+    trace.stages.some((stage) => {
+      const step = trace.steps.get(key(page, stage));
+      // A page that joined the run later (Next) owes only the stages it was put first for.
+      const owed = step !== undefined || (trace.plannedPages.has(page) && trace.planned.includes(stage));
+      return owed && step?.state !== "finished" && step?.state !== "skipped";
+    }),
+  );
+}
 
 function buildTrace(events: ProgressEvent[]): Trace {
   const started = events.find((e) => e.kind === "started");
@@ -59,6 +74,8 @@ function buildTrace(events: ProgressEvent[]): Trace {
     if (!pages.includes(event.pageId)) pages.push(event.pageId);
     if (!stages.includes(event.stage)) stages.push(event.stage);
     const step = steps.get(key(event.pageId, event.stage)) ?? { state: "queued" };
+    // Continue passes over what the run had already finished; that is still this run's work.
+    if (event.kind === "skipped" && event.message === "done" && step.state === "finished") continue;
     if (STEP_STATES.has(event.kind)) step.state = event.kind as StepState;
     if (event.model) step.model = event.model;
     if (event.elapsedMs) step.ms = event.elapsedMs;
@@ -70,7 +87,7 @@ function buildTrace(events: ProgressEvent[]): Trace {
     return index < 0 ? STAGES.length : index;
   };
   stages.sort((a, b) => order(a) - order(b));
-  return { pages, stages, planned: [...(started?.stages ?? [])], steps, next, elapsedMs };
+  return { pages, stages, planned: [...(started?.stages ?? [])], plannedPages: new Set(started?.pages), steps, next, elapsedMs };
 }
 
 export function formatDuration(ms: number): string {
@@ -93,11 +110,18 @@ export function ActivityPanel() {
   const redoable = running ? [] : trace.pages.filter((page) => trace.stages.some((stage) => doneBefore(trace.steps.get(key(page, stage)) ?? { state: "queued" })));
   /** The run's stages again on ``pages``, forced. */
   const redo = (pages: string[]) => void ws.run({ kind: "stages", stages: trace.planned as StageName[], scope: "page", pageIds: pages, force: true });
+  const known = new Set(ws.project?.pages.map((p) => p.id));
+  const unfinished = running || job.masked ? [] : unfinishedPages(trace).filter((page) => known.has(page));
+  const resume = () => void ws.run({ kind: "stages", stages: trace.planned as StageName[], scope: "page", pageIds: unfinished, force: job.force, resume: true });
   const stepOf = (page: string, stage: string) => trace.steps.get(key(page, stage)) ?? { state: "queued" };
   /** The run's stages on ``page`` next: forced when the page ran any of them (Redo). */
   const runNext = (page: string) => void ws.runNext(page, trace.planned as StageName[], trace.planned.some((stage) => settled(stepOf(page, stage))));
-  /** One stage on one page next (the circle on a step); forced when it ran. After the run, a Redo of its own. */
-  const redoStep = (page: string, stage: string) => void ws.runNext(page, [stage as StageName], running ? settled(stepOf(page, stage)) : true);
+  /** One stage on one page next (the circle on a step); forced when it ran. After the run, a Redo of its own,
+   * or for a failed step the rest of the run with it. */
+  const redoStep = (page: string, stage: string) => {
+    if (unfinished.includes(page) && stepOf(page, stage).state === "failed") resume();
+    else void ws.runNext(page, [stage as StageName], running ? settled(stepOf(page, stage)) : true);
+  };
 
   return (
     <div className="flex flex-col gap-3">
@@ -113,6 +137,11 @@ export function ActivityPanel() {
           {running && (
             <Button variant="outline" size="sm" onClick={() => void ws.stop()}>
               Stop
+            </Button>
+          )}
+          {unfinished.length > 0 && (
+            <Button size="sm" title="Run what is left of this run. Pages it finished are not run again." onClick={resume}>
+              <Play size={14} /> Continue {unfinished.length} page{unfinished.length === 1 ? "" : "s"}
             </Button>
           )}
           {redoable.length > 0 && (
@@ -148,6 +177,7 @@ export function ActivityPanel() {
               stages={stages}
               steps={stages.map((stage) => stepOf(page, stage))}
               job={job}
+              resumes={unfinished.includes(page)}
               nextPlace={running && trace.next.includes(page) ? trace.next.indexOf(page) + 1 : undefined}
               onRedo={redoable.includes(page) ? () => redo([page]) : undefined}
               onNext={running && !trace.next.includes(page) && !trace.stages.some((stage) => isActive(stepOf(page, stage))) ? () => runNext(page) : undefined}
@@ -168,6 +198,7 @@ function PageTrace({
   stages,
   steps,
   job,
+  resumes,
   nextPlace,
   redoes,
   onRedo,
@@ -178,6 +209,8 @@ function PageTrace({
   stages: string[];
   steps: Step[];
   job: JobState;
+  /** Retrying its failed step continues the run. */
+  resumes: boolean;
   /** Its place among the pages put first, while it waits its turn. */
   nextPlace?: number;
   /** Next would run stages it already ran (a Redo). */
@@ -242,7 +275,7 @@ function PageTrace({
       {expanded && (
         <ol className="mb-1.5 ml-[22px] flex flex-col border-l border-line-soft pl-2">
           {stages.map((stage, i) => (
-            <StepRow key={stage} stage={stage} step={steps[i]} running={job.status === "running"} onRedo={() => onRedoStep(stage)} />
+            <StepRow key={stage} stage={stage} step={steps[i]} running={job.status === "running"} resumes={resumes && steps[i].state === "failed"} onRedo={() => onRedoStep(stage)} />
           ))}
         </ol>
       )}
@@ -259,10 +292,12 @@ const DOT: Record<StepState, string> = {
   failed: "bg-danger",
 };
 
-function StepRow({ stage, step, running, onRedo }: { stage: string; step: Step; running: boolean; onRedo: () => void }) {
+function StepRow({ stage, step, running, resumes, onRedo }: { stage: string; step: Step; running: boolean; resumes: boolean; onRedo: () => void }) {
   const label = STAGE_LABEL[stage] ?? stage;
   const runOver = !running;
-  const title = !running
+  const title = resumes
+    ? `Retry ${label} on this page, then finish the rest of the run`
+    : !running
     ? `Redo ${label} on this page; what you edited is kept`
     : settled(step)
       ? `Redo ${label} on this page next, as soon as the running stage finishes; what you edited is kept`
@@ -295,7 +330,7 @@ function StepRow({ stage, step, running, onRedo }: { stage: string; step: Step; 
             type="button"
             className="flex-none cursor-pointer rounded-full transition-opacity duration-[20ms] ease-in hover:opacity-70"
             title={title}
-            aria-label={running ? `${settled(step) ? "Redo" : "Run"} ${label} next` : `Redo ${label}`}
+            aria-label={running ? `${settled(step) ? "Redo" : "Run"} ${label} next` : `${resumes ? "Retry" : "Redo"} ${label}`}
             onClick={onRedo}
           >
             <StepIcon state={step.state} />
