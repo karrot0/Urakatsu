@@ -1,8 +1,9 @@
 // Font choice: the installed families (from the service) with search, and the typesetting default.
+// Pinned fonts are listed first in every picker; they are kept in this browser.
 
 import { useEffect, useMemo, useState } from "react";
 
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, Pin, PinOff } from "lucide-react";
 
 import { cn } from "cn";
 
@@ -32,6 +33,25 @@ export function useDefaultFont(): string | undefined {
   return preferred.find((family) => names.has(family.toLowerCase())) ?? preferred[0];
 }
 
+const PINNED_KEY = "urakatsu.pinnedFonts";
+
+function loadPinned(): string[] {
+  try {
+    const stored: unknown = JSON.parse(localStorage.getItem(PINNED_KEY) ?? "[]");
+    return Array.isArray(stored) ? stored.filter((family) => typeof family === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePinned(pinned: string[]): void {
+  try {
+    localStorage.setItem(PINNED_KEY, JSON.stringify(pinned));
+  } catch {
+    // Storage is off or full: the pins last until the picker closes.
+  }
+}
+
 const popupItem = (selected: boolean) =>
   cn(
     "flex w-full min-h-[30px] cursor-default items-center gap-2 rounded-control px-2 py-0.5 text-left text-sm text-fg outline-none transition-colors duration-[20ms] ease-in select-none",
@@ -55,17 +75,25 @@ export function FontPicker({
   const families = useFontFamilies();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [pinned, setPinned] = useState(loadPinned);
   const shown = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return (needle ? families.filter((f) => f.toLowerCase().includes(needle)) : families).slice(0, 300);
-  }, [families, query]);
+    const found = needle ? families.filter((f) => f.toLowerCase().includes(needle)) : families;
+    return [...found.filter((f) => pinned.includes(f)), ...found.filter((f) => !pinned.includes(f))].slice(0, 300);
+  }, [families, query, pinned]);
+  const togglePin = (family: string) => {
+    const next = pinned.includes(family) ? pinned.filter((f) => f !== family) : [...pinned, family];
+    setPinned(next);
+    savePinned(next);
+  };
   useFontFaces(open ? [value || defaultFont, ...shown] : [value || defaultFont]);
   return (
     <Popover
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
-        if (!next) setQuery("");
+        if (next) setPinned(loadPinned()); // another picker may have changed them
+        else setQuery("");
       }}
       align="start"
       className="w-[280px] p-1"
@@ -104,21 +132,40 @@ export function FontPicker({
         >
           <span className="text-fg-2">{defaultFont ? `Default (${defaultFont})` : placeholder}</span>
         </button>
-        {shown.map((family) => (
-          <button
-            key={family}
-            role="option"
-            aria-selected={family === value}
-            className={popupItem(family === value)}
-            style={{ fontFamily: `"${family}"` }}
-            onClick={() => {
-              onChange(family);
-              setOpen(false);
-            }}
-          >
-            {family}
-          </button>
-        ))}
+        {shown.map((family, index) => {
+          const isPinned = pinned.includes(family);
+          const lastPinned = isPinned && index + 1 < shown.length && !pinned.includes(shown[index + 1]);
+          return (
+            <div key={family} role="presentation" className={cn("group relative", lastPinned && "mb-1 border-b border-line-soft pb-1")}>
+              <button
+                role="option"
+                aria-selected={family === value}
+                className={cn(popupItem(family === value), "pr-8")}
+                style={{ fontFamily: `"${family}"` }}
+                onClick={() => {
+                  onChange(family);
+                  setOpen(false);
+                }}
+              >
+                <span className="min-w-0 truncate">{family}</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={isPinned}
+                aria-label={`${isPinned ? "Unpin" : "Pin"} ${family}`}
+                title={isPinned ? "Unpin" : "Pin to the top of the list"}
+                className={cn(
+                  "absolute top-[3px] right-1 inline-flex size-6 cursor-pointer items-center justify-center rounded-control outline-none hover:bg-hover focus-visible:opacity-100 focus-visible:shadow-focus",
+                  isPinned ? "text-brand" : "text-icon-2 opacity-0 group-hover:opacity-100 pointer-coarse:opacity-100",
+                )}
+                onClick={() => togglePin(family)}
+              >
+                {isPinned ? <PinOff size={14} className="hidden group-hover:block" /> : null}
+                <Pin size={14} className={cn(isPinned && "fill-current group-hover:hidden")} />
+              </button>
+            </div>
+          );
+        })}
         {families.length > 0 && shown.length === 0 && <p className="p-2 text-xs tracking-[0.005em] text-fg-2">No fonts match.</p>}
       </ScrollArea>
     </Popover>
