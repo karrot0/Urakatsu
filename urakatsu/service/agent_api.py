@@ -73,7 +73,7 @@ def agent_router(agents: AgentService) -> APIRouter:
 
     @router.get("/subscriptions")
     def list_subscriptions():
-        """The coding-agent CLIs an agent can run on (Claude, OpenCode, GitHub Copilot, Antigravity):
+        """The coding-agent CLIs an agent can run on (Claude, OpenCode, GitHub Copilot, Antigravity, Muse Code):
         whether each is installed, how to sign in, and why the last listing found no models."""
         from urakatsu.agents.cli_agents import CLI_AGENTS, resolve_command
 

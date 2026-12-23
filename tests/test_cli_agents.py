@@ -10,6 +10,7 @@ from urakatsu.agents import cli_agents
 from urakatsu.agents.cli_agents import CliAgentBackend, CliAgents, CliAgentSpec, listed_models
 from urakatsu.agents.messages import Message, ReasoningDelta, TextDelta, ToolCallRequest, ToolSpec
 
+MUSE = cli_agents.CLI_AGENTS["muse"]  # read here: conftest empties the table for each test
 FAKE = Path(__file__).parent / "agents_fixtures" / "fake_acp_agent.py"
 TOOLS = [ToolSpec("get_page_count", "How many pages.", {"type": "object", "properties": {}})]
 
@@ -70,6 +71,24 @@ async def test_tool_call_goes_through_the_turn_and_permissions_are_sorted(fake_a
         assert json.loads(reply)["first"] == "And again?"
     finally:
         await agents.close()
+
+
+@pytest.mark.parametrize("mode, expected", [("allowAll", "allowAll"), ("default", "ask")])
+async def test_session_gets_the_spec_mode_when_the_cli_offers_it(monkeypatch, isolated_home, mode, expected):
+    monkeypatch.setitem(cli_agents.CLI_AGENTS, "fake", CliAgentSpec("fake", "Fake CLI", (sys.executable, str(FAKE)), mode=mode))
+    agents = CliAgents()
+    try:
+        reply, _ = await run_turn(CliAgentBackend(agents, "fake", "fake/small", "fake:fake/small"), [Message("user", "How many pages?")])
+        assert json.loads(reply)["mode"] == expected
+    finally:
+        await agents.close()
+
+
+def test_muse_runs_without_approval_only_because_it_has_no_tools_of_its_own():
+    """``allowAll`` is safe only while the command line limits Muse to Urakatsu's MCP tools."""
+    assert MUSE.mode == "allowAll"
+    assert 'run.toolset=["mcp__urakatsu__*"]' in MUSE.command
+    assert {"--disable-shell", "--disable-write", "--trust-workspace"} <= set(MUSE.command)
 
 
 def test_listed_models_reads_both_shapes():

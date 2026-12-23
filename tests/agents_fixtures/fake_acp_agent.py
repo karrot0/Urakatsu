@@ -6,7 +6,7 @@ import sys
 import threading
 import urllib.request
 
-state = {"mcp": None, "model": None, "prompts": 0}
+state = {"mcp": None, "model": None, "mode": "ask", "prompts": 0}
 lock = threading.Lock()
 pending = {}
 next_id = [1000]
@@ -53,7 +53,7 @@ def prompt(request_id, params):
     names = [tool["name"] for tool in listed["result"]["tools"]]
     called = mcp({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_page_count", "arguments": {}}})
     result = called["result"]["content"][0]["text"]
-    summary = {"model": state["model"], "own": own["outcome"].get("optionId"), "shell": shell["outcome"].get("optionId"), "tools": names, "result": result, "prompts": state["prompts"], "first": text[:12]}
+    summary = {"model": state["model"], "mode": state["mode"], "own": own["outcome"].get("optionId"), "shell": shell["outcome"].get("optionId"), "tools": names, "result": result, "prompts": state["prompts"], "first": text[:12]}
     update(session, "agent_message_chunk", json.dumps(summary))
     send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
 
@@ -74,9 +74,12 @@ for line in sys.stdin:
         if servers:
             state["mcp"] = servers[0]["url"]
         options = [{"value": "fake/large", "name": "Fake / Large"}, {"value": "fake/small", "name": "Fake / Small"}]
-        send({"jsonrpc": "2.0", "id": request_id, "result": {"sessionId": "s1", "configOptions": [{"id": "model", "category": "model", "type": "select", "currentValue": "fake/large", "options": options}]}})
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"sessionId": "s1", "modes": {"currentModeId": "ask", "availableModes": [{"id": "ask"}, {"id": "allowAll"}]}, "configOptions": [{"id": "model", "category": "model", "type": "select", "currentValue": "fake/large", "options": options}]}})
     elif method == "session/set_config_option":
         state["model"] = params["value"]
+        send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+    elif method == "session/set_mode":
+        state["mode"] = params["modeId"]
         send({"jsonrpc": "2.0", "id": request_id, "result": {}})
     elif method == "session/prompt":
         threading.Thread(target=prompt, args=(request_id, params), daemon=True).start()

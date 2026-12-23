@@ -2,7 +2,7 @@
 
 Four sources, none of them a hand-written model list:
 - ChatGPT: the signed-in account's models (``chatgpt.py``).
-- Coding-agent subscriptions: Claude, OpenCode, GitHub Copilot and Antigravity, through their
+- Coding-agent subscriptions: Claude, OpenCode, GitHub Copilot, Antigravity and Muse Code, through their
   own signed-in CLIs (``cli_agents.py``); each lists the models its account offers.
 - Translation providers that are LLMs: whatever their listing returns with the keys and
   endpoints set under Settings, Providers. Services that only translate (DeepL, Google

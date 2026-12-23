@@ -10,7 +10,7 @@ export interface AgentModel {
   provider_name: string;
   model: string;
   name: string;
-  /** subscription: a coding-agent CLI signed in with its own account (Claude, OpenCode, Copilot, Antigravity). */
+  /** subscription: a coding-agent CLI signed in with its own account (Claude, OpenCode, Copilot, Antigravity, Muse Code). */
   source: "chatgpt" | "subscription" | "provider" | "local";
   vision: boolean;
 }

@@ -113,6 +113,7 @@ coding-agent CLIs installed on this machine, billed to their own subscription:
 | OpenCode | `opencode acp` | `opencode auth login` |
 | GitHub Copilot | `copilot --acp` | `copilot`, then `/login` |
 | Antigravity | `agy acp` | `agy`, with Google |
+| Muse Code | `muse acp`, limited to Urakatsu's tools | `muse login` |
 
 They are driven over the Agent Client Protocol, as Orca does. Each CLI runs its own model loop
 and reaches Urakatsu's tools through a loopback MCP server (a stdio bridge,

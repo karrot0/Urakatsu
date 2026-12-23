@@ -944,7 +944,7 @@ function SignInCard({ signIn, onSignIn, onCancel, openProviders }: { signIn: { u
     <div className="flex flex-col gap-3 rounded-card bg-surface p-4 shadow-raised">
       <div className="flex flex-col gap-1">
         <h3 className="text-sm font-semibold">Choose a model for the assistant</h3>
-        <p className="text-xs text-fg-2">Sign in with your ChatGPT plan, or add an API key for a chat model such as OpenAI, Claude, Gemini or DeepSeek. Claude Code, OpenCode, GitHub Copilot and Antigravity also work on their own subscription once their CLI is installed and signed in.</p>
+        <p className="text-xs text-fg-2">Sign in with your ChatGPT plan, or add an API key for a chat model such as OpenAI, Claude, Gemini or DeepSeek. Claude Code, OpenCode, GitHub Copilot, Antigravity and Muse Code also work on their own subscription once their CLI is installed and signed in.</p>
         <SubscriptionList />
       </div>
       {signIn ? (

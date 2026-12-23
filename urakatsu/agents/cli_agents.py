@@ -1,14 +1,15 @@
-"""Agents that run on the user's own coding-agent subscription: Claude, OpenCode, GitHub Copilot, Antigravity.
+"""Agents that run on the user's own coding-agent subscription: Claude, OpenCode, GitHub Copilot, Antigravity,
+Muse Code.
 
 Each vendor's CLI is started as a subprocess speaking the Agent Client Protocol (ACP,
 agentclientprotocol.com: JSON-RPC 2.0, one message per line over stdio), the same way Orca
 runs them. The CLI signs in with its own account (``claude`` /login, ``opencode auth login``,
-``copilot`` /login, ``agy`` with Google), so requests are billed to that subscription and no
+``copilot`` /login, ``agy`` with Google, ``muse login``), so requests are billed to that subscription and no
 key is stored here.
 
 - Claude Code has no ACP mode of its own; it runs through ``@agentclientprotocol/claude-agent-acp``
   (``claude-agent-acp`` on PATH, else ``npx -y``), which drives the signed-in ``claude``.
-- OpenCode ``opencode acp``, Copilot ``copilot --acp``, Antigravity ``agy acp``.
+- OpenCode ``opencode acp``, Copilot ``copilot --acp``, Antigravity ``agy acp``, Muse Code ``muse acp``.
 
 Models come from the CLI itself: ``session/new`` answers with ``models.availableModels`` (set
 with ``session/set_model``) or a ``configOptions`` entry of category ``model`` (set with
@@ -23,7 +24,8 @@ transcripts, access levels, tool events and the UI behave as for the API-key bac
 
 The CLI's own tools (shell, file edits) are refused: every ``session/request_permission`` is
 answered with a reject option, Claude's session is put in ``default`` (ask) mode, OpenCode is
-told to ask for shell and edits, and the working directory is an empty scratch folder.
+told to ask for shell and edits, Muse is started with no tools but Urakatsu's, and the working
+directory is an empty scratch folder.
 
 An ACP session is kept per conversation while its messages only grow, so a follow-up sends
 just the new user message; otherwise (another model, a compacted history, a restart) a new
@@ -89,6 +91,9 @@ class CliAgentSpec:
     env: dict[str, str] = field(default_factory=dict)
     # Model ids that only alias another listed model.
     hidden_models: frozenset[str] = frozenset()
+    # The permission mode a session is put in, when the CLI offers it. Claude's ``default`` asks
+    # before its own tools, which are then refused.
+    mode: str = "default"
 
 
 CLI_AGENTS: dict[str, CliAgentSpec] = {
@@ -122,6 +127,25 @@ CLI_AGENTS: dict[str, CliAgentSpec] = {
             "Antigravity",
             ("agy", "acp"),
             login="Run `agy` in a terminal and sign in with Google.",
+        ),
+        CliAgentSpec(
+            "muse",
+            "Muse Code",
+            (
+                "muse",
+                "acp",
+                "--disable-shell",
+                "--disable-write",
+                "--disable-request-user-input",
+                # Muse starts a session's MCP servers only in a trusted workspace; this one is the empty scratch folder.
+                "--trust-workspace",
+                "-c",
+                f'run.toolset=["mcp__{MCP_SERVER_NAME}__*"]',
+            ),
+            login="Install Meta's Muse Code CLI and run `muse login` in a terminal.",
+            # The toolset leaves Muse only Urakatsu's tools, which run under the turn's access level. In the
+            # asking modes Muse's own reviewer model judges each call and can refuse it without asking here.
+            mode="allowAll",
         ),
     )
 }
@@ -766,9 +790,10 @@ class CliAgents:
                 timeout=REQUEST_TIMEOUT,
             )
         modes = [m.get("id") for m in (result.get("modes") or {}).get("availableModes") or ()]
-        if "default" in modes:  # Claude: ask before its own tools, which are then refused
+        mode = CLI_AGENTS[provider].mode
+        if mode in modes:
             try:
-                await connection.request("session/set_mode", {"sessionId": session.id, "modeId": "default"}, timeout=REQUEST_TIMEOUT)
+                await connection.request("session/set_mode", {"sessionId": session.id, "modeId": mode}, timeout=REQUEST_TIMEOUT)
             except AgentError as error:
                 log.info("%s kept its permission mode: %s", provider, error)
         self._sessions[key] = session
