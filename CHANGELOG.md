@@ -1,3 +1,15 @@
+## [0.4.0](https://github.com/karrot0/Urakatsu/compare/v0.3.0..v0.4.0) - 2026-12-24
+
+### ⛰️  Features
+
+- *(editor)* Place images over a page and preview fonts live - ([362cfde](https://github.com/karrot0/Urakatsu/commit/362cfde531036d618f5fabc60b30cfaa63f0a237))
+- *(export)* Keep text editable in exported PSD files - ([367f668](https://github.com/karrot0/Urakatsu/commit/367f668c764b2b5119545411596b3cda6c0ad164))
+
+### 🐛 Bug Fixes
+
+- *(renderer)* Size fitted text smoothly and keep hand-stacked lines - ([65448a6](https://github.com/karrot0/Urakatsu/commit/65448a681a9c8fb6237f45e7268ce1e0404931f8))
+
+
 ## [0.3.0](https://github.com/karrot0/Urakatsu/compare/v0.2.1..v0.3.0) - 2026-12-23
 
 ### ⛰️  Features
