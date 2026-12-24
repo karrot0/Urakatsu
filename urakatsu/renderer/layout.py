@@ -187,6 +187,46 @@ def largest_fitting_font_size(
     return None
 
 
+# Steps between the sizes ``largest_fitting_font_size_dense`` tries, as a share of the size.
+FIT_STEP = 0.97
+
+
+def largest_fitting_font_size_dense(
+    minimum: float,
+    maximum: float,
+    layout_at: Callable[[float], T],
+    fits: Callable[[T], bool],
+    possible: Callable[[float], bool],
+) -> Optional[T]:
+    """Like ``largest_fitting_font_size``, trying every size a few percent apart from the top down.
+
+    Whether a size fits is not monotonic: a larger one can fit on fewer lines where a smaller one does
+    not. Eight probes over a wide range step over such sizes, so a box made a little bigger could get
+    much smaller text. ``possible`` rules sizes out without laying them out."""
+    size = maximum
+    above: Optional[float] = None  # the size tried before, which is too large
+    while True:
+        if possible(size):
+            best = layout_at(size)
+            if fits(best):
+                break
+        if size <= minimum:
+            return None
+        above = size
+        size = max(size * FIT_STEP, minimum)
+    if above is None:
+        return best
+    low, high = size, above
+    while high - low > 0.02:
+        middle = (low + high) * 0.5
+        candidate = layout_at(middle)
+        if fits(candidate):
+            best, low = candidate, middle
+        else:
+            high = middle
+    return best
+
+
 class TextLayout:
     """``TextLayout``: builder for one text block. ``with_*`` methods mutate and return self."""
 
@@ -215,6 +255,12 @@ class TextLayout:
         self.style_keys: Optional[list[tuple]] = None
         self.style_fonts: dict[tuple, list[Font]] = {}
         self.style_scales: Optional[list[float]] = None
+        # The text's own line breaks are where its lines end: fitting changes the size, not the lines.
+        self.held_lines: bool = False
+
+    def with_held_lines(self) -> "TextLayout":
+        self.held_lines = True
+        return self
 
     def with_font_size(self, size: float) -> "TextLayout":
         self.font_size = size
@@ -339,6 +385,17 @@ class TextLayout:
         )
         eps = 1.1920929e-07
 
+        if self.held_lines:
+            # Lines too long to be readable in one piece are wrapped after all.
+            held = self.clone()
+            held.min_font_size = minimum
+            best = held._largest(text, minimum, maximum, max_width, max_height)
+            if best is not None:
+                return best
+            wrapped = self.clone()
+            wrapped.held_lines = False
+            return wrapped.run_auto(text)
+
         def fits(layout: LayoutRun) -> bool:
             return (
                 not layout.overflowed()
@@ -383,9 +440,30 @@ class TextLayout:
         # Koharu bisects between the minimum and maximum here, which needs the minimum to fit. It
         # need not: balanced lines at a small size can come out a few pixels wider than the box.
         # With free text sized to its box (text_renderer._automatic_maximum) the range is wide,
-        # so Urakatsu probes down from the top as for balloons.
-        best = largest_fitting_font_size(minimum, maximum, lambda size: self.run_with_size(text, size), fits)
+        # so Urakatsu searches down from the top.
+        best = self._largest(text, minimum, maximum, max_width, max_height)
         return best if best is not None else self.run_with_size(text, minimum)
+
+    def _largest(self, text: str, minimum: float, maximum: float, max_width: float, max_height: float) -> Optional[LayoutRun]:
+        """The largest layout that fits the box, or ``None``."""
+        eps = 1.1920929e-07
+
+        def fits(layout: LayoutRun) -> bool:
+            return not layout.overflowed() and layout.width <= max_width + eps and layout.height <= max_height + eps
+
+        # How long the text is and how far apart its lines are, per pixel of size: a size whose lines
+        # cannot hold the text within the box needs no layout.
+        sample = self.run_with_size(text, minimum)
+        vertical = self.writing_mode.is_vertical()
+        advance = sum(abs(glyph.y_advance if vertical else glyph.x_advance) for line in sample.lines for glyph in line.glyphs)
+        along, across = (max_height, max_width) if vertical else (max_width, max_height)
+        pitch = self.line_height if self.line_height is not None else 1.0
+
+        def possible(size: float) -> bool:
+            lines = math.ceil(advance / minimum * size * 0.9 / along) if along > 0 else 1
+            return (lines - 1) * pitch * size * 0.9 <= across
+
+        return largest_fitting_font_size_dense(minimum, maximum, lambda size: self.run_with_size(text, size), fits, possible)
 
     def clone(self) -> "TextLayout":
         import copy
@@ -396,7 +474,9 @@ class TextLayout:
         """``TextLayout::run_with_size``: shape, break, balance lines, position baselines."""
         shaper = TextShaper()
         line_breaker = LineBreaker()
-        if (
+        if self.held_lines:
+            line_breaker = line_breaker.with_mandatory_only()
+        elif (
             self.writing_mode is not WritingMode.VERTICAL_RL
             and self.hyphenation_policy != HyphenationPolicy.DISABLED
             and self.hyphenation_lang is not None

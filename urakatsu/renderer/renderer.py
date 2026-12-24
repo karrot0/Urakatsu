@@ -594,6 +594,7 @@ class _Traversal:
             tracking=typography.tracking or 0.0 if typography is not None else 0.0,
             text_inset=(4.0, 4.0, 4.0, 4.0),
             point_text=not is_bubble and layout.kind == c.TextLayoutKind.POINT,
+            held_lines=isinstance(translation.text.origin, c.UserOrigin) and _stacked(text),
             styles=[
                 TextStyleRun(
                     start=style.start,
@@ -765,6 +766,16 @@ def _flow_anchor(snapshot: Snapshot, content: str) -> Optional[tuple[float, floa
     if bounds is None:
         return None
     return (bounds.x + bounds.width * 0.5, bounds.y + bounds.height * 0.5)
+
+
+# The longest line, in characters, that counts as stacked by hand; longer ones are paragraphs, which wrap.
+STACKED_LINE = 40
+
+
+def _stacked(text: str) -> bool:
+    """Whether the text is a few short lines, each on its own line on purpose."""
+    lines = text.strip().splitlines()
+    return len(lines) > 1 and all(len(line) <= STACKED_LINE for line in lines)
 
 
 def _resolve_writing_mode(text: str, bounds: LayoutBox, typography, analysis) -> WritingMode:

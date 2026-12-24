@@ -148,6 +148,8 @@ class TextNodeDescriptor:
     fx_scale_reference_em: Optional[float] = None
     # Space after each character, in thousandths of an em of its size (Photoshop's tracking).
     tracking: float = 0.0
+    # Lines broken by hand stay as they are when the size is fitted.
+    held_lines: bool = False
 
 
 @dataclass
@@ -418,6 +420,8 @@ class TextRenderer:
             layout = layout.with_hyphenation_policy(HyphenationPolicy.LAST_RESORT)
         if descriptor.auto_fit and not descriptor.point_text:
             layout = layout.with_max_font_size(maximum).with_min_font_size(minimum)
+            if descriptor.held_lines:
+                layout = layout.with_held_lines()
         else:
             layout = layout.with_font_size(descriptor.font_size if descriptor.font_size is not None else maximum)
 

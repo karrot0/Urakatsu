@@ -236,6 +236,13 @@ class LineBreaker:
 
     def __init__(self) -> None:
         self.hyphenation: Optional[HyphenationOptions] = None
+        self.mandatory_only = False
+
+    def with_mandatory_only(self) -> "LineBreaker":
+        """Breaks only where the text has a line break of its own."""
+        self.mandatory_only = True
+        self.hyphenation = None
+        return self
 
     def with_hyphenation(self, options: HyphenationOptions) -> "LineBreaker":
         self.hyphenation = options
@@ -260,6 +267,8 @@ class LineBreaker:
 
     def line_segments(self, text: str) -> list[LineSegment]:
         opportunities = self.line_break_opportunities(text)
+        if self.mandatory_only:
+            opportunities = [op for op in opportunities if op.is_mandatory or op.offset in (0, len(text))]
         segments: list[LineSegment] = []
         for start_op, end_op in zip(opportunities, opportunities[1:]):
             start = start_op.offset
