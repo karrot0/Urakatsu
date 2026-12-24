@@ -30,7 +30,7 @@ from ..scene.components import Geometry
 from .types import TextAlign, WritingMode
 
 if TYPE_CHECKING:  # pragma: no cover
-    from .text_renderer import TextScene
+    from .text_renderer import TextScene, TextSetting
     from .warp import Distortion
 
 Affine = tuple[float, float, float, float, float, float]
@@ -198,6 +198,8 @@ class Layer:
     element_angle: float = 0.0
     # Warp text / free transform of a text layer, in its local (layout) axes before ``placement``.
     distortion: Optional["Distortion"] = None
+    # A text layer's layout and paint, for exports that keep its text editable (``psd_type.py``).
+    setting: Optional["TextSetting"] = None
 
     def raster_image(self) -> Optional[RasterImage]:
         return self.raster
@@ -309,6 +311,7 @@ class Frame:
             dependencies=list(layer.dependencies),
             element_angle=layer.element_angle,
             distortion=layer.distortion,
+            setting=layer.setting,
         )
         return Frame(
             revision=self.revision,

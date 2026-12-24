@@ -3,8 +3,8 @@
 Each layer of the render (``Frame.layers``) becomes a PSD layer, bottom to top: the page art, the
 cleanup (inpainting), brush and other raster layers, then every text block as its own layer in a
 "Text" group. Layers keep their visibility, opacity and name (a text layer is named after its
-text). Text is raster: Photoshop's editable type needs its text engine data, which no format
-outside Photoshop writes reliably, so the text keeps its rendered look and position instead.
+text). A text layer is Photoshop type that can be edited there, with its borders, shadow and glow as
+a layer style (``psd_type.py``); only text in perspective, which Photoshop has no type for, is pixels.
 
 Koharu exports PSD too (its ``psd`` export); this writer is Urakatsu's own: 8-bit RGB with an
 alpha channel per layer, PackBits (RLE) compressed like Photoshop's own files, plus the flattened
@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import io
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
@@ -39,6 +39,8 @@ class PsdLayer:
     opacity: float = 1.0
     # "open"/"closed" starts a group (it sits above its layers), "end" closes one (below them).
     section: Optional[str] = None
+    # More tagged blocks (key, data), such as a text layer's type and layer style.
+    blocks: list[tuple[bytes, bytes]] = field(default_factory=list)
 
 
 def _packbits_rows(channel: np.ndarray) -> tuple[list[int], bytes]:
@@ -99,6 +101,7 @@ def _record(layer: PsdLayer) -> tuple[bytes, bytes]:
     if layer.section:
         kind = {"open": 1, "closed": 2, "end": 3}[layer.section]
         extra += _block(b"lsct", struct.pack(">I", kind) + (b"8BIMpass" if kind != 3 else b""))
+    extra += b"".join(_block(key, data) for key, data in layer.blocks)
     record += struct.pack(">I", len(extra)) + extra
     return record, b"".join(data for _, data in channels)
 
@@ -123,13 +126,18 @@ def write_psd(width: int, height: int, layers: list[PsdLayer], flattened: Image.
     image_data += b"".join(data for _, data in rows)
 
     header = b"8BPS" + struct.pack(">H6xHIIHH", 1, 3, height, width, 8, 3)
-    return header + struct.pack(">I", 0) + struct.pack(">I", 0) + struct.pack(">I", len(section)) + section + image_data
+    # 72 pixels an inch, so a type size in points is one in pixels.
+    resolution = struct.pack(">IHHIHH", 72 << 16, 1, 1, 72 << 16, 1, 1)
+    resources = b"8BIM" + struct.pack(">HHI", 1005, 0, len(resolution)) + resolution
+    header += struct.pack(">I", 0) + struct.pack(">I", len(resources)) + resources
+    return header + struct.pack(">I", len(section)) + section + image_data
 
 
 def frame_psd(frame, names: Optional[dict[str, str]] = None) -> bytes:
     """A rendered page (``Frame``) as a PSD: its raster layers, then its text blocks in a "Text"
     group. ``names`` maps a raster layer's entity to the name the editor shows for it."""
     from .frame import ImageKind, _rounded_out
+    from .psd_type import type_layer
     from .svg import split_index
 
     names = names or {}
@@ -140,7 +148,18 @@ def frame_psd(frame, names: Optional[dict[str, str]] = None) -> bytes:
         left, top, right, bottom = _rounded_out(layer.bounds)
         if right <= left or bottom <= top:
             return
-        out.append(PsdLayer(name=name, image=layer.image(), left=left, top=top, visible=layer.presentation.visible, opacity=layer.presentation.opacity))
+        type_ = type_layer(layer, sum(bool(done.blocks) for done in out)) if layer.is_text() else None
+        out.append(
+            PsdLayer(
+                name=name,
+                image=layer.image() if type_ is None else type_.image,
+                left=left,
+                top=top,
+                visible=layer.presentation.visible,
+                opacity=layer.presentation.opacity,
+                blocks=type_.blocks if type_ is not None else [],
+            )
+        )
 
     default = {ImageKind.SOURCE: "Original", ImageKind.CLEANUP: "Cleanup", ImageKind.PAINT: "Brush", ImageKind.EMBEDDED: "Image"}
     for layer in frame.layers[:split]:

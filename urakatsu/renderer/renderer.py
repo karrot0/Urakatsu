@@ -346,6 +346,7 @@ class Renderer:
                 dependencies=[],
                 element_angle=draft.frame.angle_degrees,
                 distortion=distortion,
+                setting=rendered.setting,
             ),
             diagnostics,
         )

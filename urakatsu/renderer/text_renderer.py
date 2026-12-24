@@ -203,11 +203,25 @@ class RenderedTextMetadata:
 
 
 @dataclass
+class TextSetting:
+    """How a text layer was laid out and painted, which a PSD keeps so its text stays editable
+    (``psd_type.py``)."""
+
+    layout: LayoutRun
+    options: "TextRenderOptions"  # sizes as drawn, after ``fx_scale_reference_em``
+    styles: list[Optional[TextStyleRun]]  # each character's rich text formatting
+    origin: tuple[float, float]  # where the layout's own origin stands in the layer
+    tracking: float
+    line_height: float
+
+
+@dataclass
 class RenderedTextNode:
     scene: TextScene
     local_bounds: RenderBounds
     metadata: RenderedTextMetadata
     diagnostics: list[RenderDiagnostic]
+    setting: Optional[TextSetting] = None
 
 
 @dataclass
@@ -524,6 +538,14 @@ class TextRenderer:
                 line_starts=[line.range[0] for line in run.lines],
             ),
             diagnostics=diagnostics,
+            setting=TextSetting(
+                layout=run,
+                options=options,
+                styles=per_char,
+                origin=(x, y),
+                tracking=descriptor.tracking,
+                line_height=descriptor.line_height,
+            ),
         )
 
 
