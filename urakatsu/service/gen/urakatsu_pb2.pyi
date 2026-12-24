@@ -415,18 +415,20 @@ class Region(_message.Message):
     def __init__(self, id: _Optional[str] = ..., kind: _Optional[str] = ..., label: _Optional[str] = ..., polygon: _Optional[_Iterable[_Union[Point, _Mapping]]] = ..., bounds: _Optional[_Union[Box, _Mapping]] = ..., confidence: _Optional[float] = ...) -> None: ...
 
 class RasterLayer(_message.Message):
-    __slots__ = ("id", "name", "kind", "visible", "opacity")
+    __slots__ = ("id", "name", "kind", "visible", "opacity", "frame")
     ID_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     KIND_FIELD_NUMBER: _ClassVar[int]
     VISIBLE_FIELD_NUMBER: _ClassVar[int]
     OPACITY_FIELD_NUMBER: _ClassVar[int]
+    FRAME_FIELD_NUMBER: _ClassVar[int]
     id: str
     name: str
     kind: str
     visible: bool
     opacity: float
-    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., kind: _Optional[str] = ..., visible: _Optional[bool] = ..., opacity: _Optional[float] = ...) -> None: ...
+    frame: _containers.RepeatedCompositeFieldContainer[Point]
+    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., kind: _Optional[str] = ..., visible: _Optional[bool] = ..., opacity: _Optional[float] = ..., frame: _Optional[_Iterable[_Union[Point, _Mapping]]] = ...) -> None: ...
 
 class LayerVisibilityRequest(_message.Message):
     __slots__ = ("project_id", "page_id", "layer_ids", "visible", "opacity")
@@ -453,6 +455,32 @@ class AddRasterLayerRequest(_message.Message):
     name: str
     above_layer_id: str
     def __init__(self, project_id: _Optional[str] = ..., page_id: _Optional[str] = ..., name: _Optional[str] = ..., above_layer_id: _Optional[str] = ...) -> None: ...
+
+class PlaceImageRequest(_message.Message):
+    __slots__ = ("project_id", "page_id", "image", "name", "above_layer_id")
+    PROJECT_ID_FIELD_NUMBER: _ClassVar[int]
+    PAGE_ID_FIELD_NUMBER: _ClassVar[int]
+    IMAGE_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    ABOVE_LAYER_ID_FIELD_NUMBER: _ClassVar[int]
+    project_id: str
+    page_id: str
+    image: bytes
+    name: str
+    above_layer_id: str
+    def __init__(self, project_id: _Optional[str] = ..., page_id: _Optional[str] = ..., image: _Optional[bytes] = ..., name: _Optional[str] = ..., above_layer_id: _Optional[str] = ...) -> None: ...
+
+class SetLayerFrameRequest(_message.Message):
+    __slots__ = ("project_id", "page_id", "layer_id", "frame")
+    PROJECT_ID_FIELD_NUMBER: _ClassVar[int]
+    PAGE_ID_FIELD_NUMBER: _ClassVar[int]
+    LAYER_ID_FIELD_NUMBER: _ClassVar[int]
+    FRAME_FIELD_NUMBER: _ClassVar[int]
+    project_id: str
+    page_id: str
+    layer_id: str
+    frame: _containers.RepeatedCompositeFieldContainer[Point]
+    def __init__(self, project_id: _Optional[str] = ..., page_id: _Optional[str] = ..., layer_id: _Optional[str] = ..., frame: _Optional[_Iterable[_Union[Point, _Mapping]]] = ...) -> None: ...
 
 class MoveLayerRequest(_message.Message):
     __slots__ = ("project_id", "page_id", "layer_id", "delta")

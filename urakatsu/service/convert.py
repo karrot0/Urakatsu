@@ -170,7 +170,8 @@ def page_to_proto(view: PageView) -> pb.Page:
         height=view.height,
         blocks=[block_to_proto(b) for b in view.blocks],
         raster_layers=[
-            pb.RasterLayer(id=r.id, name=r.name, kind=r.kind, visible=r.visible, opacity=r.opacity) for r in view.raster_layers
+            pb.RasterLayer(id=r.id, name=r.name, kind=r.kind, visible=r.visible, opacity=r.opacity, frame=points_to_proto(r.frame))
+            for r in view.raster_layers
         ],
         assets=view.assets,
         stages=[pb.StageStatus(stage=s.stage, done=s.done, model=s.model or "") for s in view.stages],

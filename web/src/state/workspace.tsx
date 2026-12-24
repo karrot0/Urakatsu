@@ -284,6 +284,10 @@ export interface Actions {
   setRasterLayer(kind: "paint" | "cleanup", layerId: string | undefined, png: Uint8Array, at?: { x: number; y: number }): Promise<Page | undefined>;
   deleteLayer(layerId: string): Promise<void>;
   addRasterLayer(): Promise<void>;
+  /** Places a picture over the page (Photoshop's Place) and selects it. */
+  placeImage(file: File): Promise<void>;
+  /** Moves, scales or turns a placed image: its corners, from the top left clockwise. */
+  setLayerFrame(layerId: string, frame: { x: number; y: number }[]): Promise<void>;
   setTheme(theme: Theme): void;
   setPalette(palette: Palette): void;
   toggleOverlay(kind: "blocks" | "regions"): void;
@@ -1165,6 +1169,27 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     if (created) setState((s) => ({ ...s, rasterId: created.id, blockId: undefined }));
   }, [state, pageCall]);
 
+  const placeImage = useCallback(
+    async (file: File) => {
+      const before = new Set(currentPage(state)?.rasterLayers.map((layer) => layer.id));
+      const above = state.rasterId && before.has(state.rasterId) ? state.rasterId : "";
+      let saved: Page | undefined;
+      await pageCall(async (projectId, pageId) => {
+        const image = new Uint8Array(await file.arrayBuffer());
+        return (saved = await client.placeImage({ projectId, pageId, image, name: file.name.replace(/\.[^.]+$/, ""), aboveLayerId: above }));
+      });
+      const created = saved?.rasterLayers.find((layer) => !before.has(layer.id));
+      // Ready to be moved and scaled, in a view that shows it.
+      if (created) setState((s) => ({ ...s, rasterId: created.id, blockId: undefined, tool: "select", view: s.view === "source" ? "render" : s.view }));
+    },
+    [state, pageCall],
+  );
+
+  const setLayerFrame = useCallback(
+    (layerId: string, frame: { x: number; y: number }[]) => pageCall((projectId, pageId) => client.setLayerFrame({ projectId, pageId, layerId, frame })),
+    [pageCall],
+  );
+
   const deleteLayer = useCallback(
     async (layerId: string) => {
       await pageCall((projectId, pageId) => client.deleteLayer({ projectId, pageId, layerId }));
@@ -1354,6 +1379,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setRasterLayer,
       deleteLayer,
       addRasterLayer,
+      placeImage,
+      setLayerFrame,
       setTheme: (theme) => setState((s) => ({ ...s, theme })),
       setPalette: (palette) => setState((s) => ({ ...s, palette })),
       toggleOverlay: (kind) => setState((s) => (kind === "blocks" ? { ...s, showBlocks: !s.showBlocks } : { ...s, showRegions: !s.showRegions })),
@@ -1403,6 +1430,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setRasterLayer,
       deleteLayer,
       addRasterLayer,
+      placeImage,
+      setLayerFrame,
       linkSeries,
       unlinkSource,
       refreshSource,

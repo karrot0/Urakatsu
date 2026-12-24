@@ -1,7 +1,8 @@
 // Font choice: the installed families (from the service) with search, and the typesetting default.
 // Pinned fonts are listed first in every picker; they are kept in this browser.
+// Moving down the list, with the pointer, the wheel or the arrow keys, tries each font on (`onPreview`).
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 
 import { ChevronDown, Pin, PinOff } from "lucide-react";
 
@@ -52,25 +53,36 @@ function savePinned(pinned: string[]): void {
   }
 }
 
-const popupItem = (selected: boolean) =>
+// A font is tried on once the pointer rests on it this long, so a quick pass over the list asks for nothing.
+const PREVIEW_MS = 70;
+const PAGE_ROWS = 8;
+
+const popupItem = (selected: boolean, active: boolean) =>
   cn(
     "flex w-full min-h-[30px] cursor-default items-center gap-2 rounded-control px-2 py-0.5 text-left text-sm text-fg outline-none transition-colors duration-[20ms] ease-in select-none",
-    selected ? "bg-selected" : "hover:bg-hover focus-visible:bg-hover",
+    selected ? "bg-selected" : active ? "bg-hover" : "focus-visible:bg-hover",
+    active && "shadow-[inset_2px_0_0_var(--brand)]",
   );
 
 export function FontPicker({
   value,
   onChange,
+  onPreview,
   disabled,
   placeholder = "Typesetting default",
   defaultFont,
+  beside,
 }: {
   value: string;
   onChange: (value: string) => void;
+  /** The font highlighted in the open list ("" for the default), or null once none is and nothing was picked. */
+  onPreview?: (value: string | null) => void;
   disabled?: boolean;
   placeholder?: string;
   /** The font an empty value falls back to; shown by name instead of the placeholder. */
   defaultFont?: string;
+  /** Opens the list beside this rather than under the field, so it does not cover the text the fonts are tried on. */
+  beside?: RefObject<Element | null>;
 }) {
   const families = useFontFamilies();
   const [open, setOpen] = useState(false);
@@ -81,6 +93,56 @@ export function FontPicker({
     const found = needle ? families.filter((f) => f.toLowerCase().includes(needle)) : families;
     return [...found.filter((f) => pinned.includes(f)), ...found.filter((f) => !pinned.includes(f))].slice(0, 300);
   }, [families, query, pinned]);
+  // The highlighted row: 0 is the default, then the fonts as listed. Null until the pointer or a key picks one.
+  const [active, setActive] = useState<number | null>(null);
+  const options = useMemo(() => ["", ...shown], [shown]);
+  const listId = useId();
+  const list = useRef<HTMLDivElement>(null);
+  // Where the pointer is over the list: a scroll moves the rows under it.
+  const pointer = useRef<{ x: number; y: number } | null>(null);
+  // The arrow keys scroll the list too; the row that comes under a resting pointer then is not a choice.
+  const byKeys = useRef(false);
+  const highlighted = active === null ? undefined : options[active];
+  const preview = useRef(onPreview);
+  preview.current = onPreview;
+  useEffect(() => {
+    if (!open || highlighted === undefined) return;
+    const timer = window.setTimeout(() => preview.current?.(highlighted), PREVIEW_MS);
+    return () => window.clearTimeout(timer);
+  }, [open, highlighted]);
+  useEffect(() => () => preview.current?.(null), []);
+  const close = (picked: boolean) => {
+    setOpen(false);
+    setActive(null);
+    setQuery("");
+    pointer.current = null;
+    if (!picked) preview.current?.(null);
+  };
+  const pick = (family: string) => {
+    onChange(family);
+    close(true);
+  };
+  const highlightAt = (x: number, y: number) => {
+    const row = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-font-row]");
+    if (row && list.current?.contains(row)) setActive(Number(row.dataset.fontRow));
+  };
+  const onKeyDown = (event: KeyboardEvent) => {
+    const steps: Record<string, number> = { ArrowDown: 1, ArrowUp: -1, PageDown: PAGE_ROWS, PageUp: -PAGE_ROWS };
+    const step = steps[event.key];
+    if (step) {
+      event.preventDefault();
+      byKeys.current = true;
+      // From the font in use, or the top of a search.
+      const from = active ?? (query.trim() ? 0 : Math.max(options.indexOf(value), 0));
+      const next = Math.min(Math.max(from + step, 0), options.length - 1);
+      setActive(next);
+      list.current?.querySelector(`[data-font-row="${next}"]`)?.scrollIntoView({ block: "nearest" });
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const chosen = highlighted ?? (query.trim() ? shown[0] : undefined);
+      if (chosen !== undefined) pick(chosen);
+    }
+  };
   const togglePin = (family: string) => {
     const next = pinned.includes(family) ? pinned.filter((f) => f !== family) : [...pinned, family];
     setPinned(next);
@@ -91,11 +153,13 @@ export function FontPicker({
     <Popover
       open={open}
       onOpenChange={(next) => {
-        setOpen(next);
-        if (next) setPinned(loadPinned()); // another picker may have changed them
-        else setQuery("");
+        if (!next) return close(false);
+        setOpen(true);
+        setPinned(loadPinned()); // another picker may have changed them
       }}
       align="start"
+      side={beside ? "right" : undefined}
+      anchor={beside}
       className="w-[280px] p-1"
       trigger={
         <button
@@ -119,16 +183,51 @@ export function FontPicker({
         </button>
       }
     >
-      <Input className="mb-1 h-7" placeholder="Search fonts" aria-label="Search fonts" value={query} onChange={(e) => setQuery(e.target.value)} autoFocus />
-      <ScrollArea viewportClassName="max-h-[300px]" role="listbox" aria-label="Fonts">
+      <Input className="mb-1 h-7" placeholder="Search fonts" aria-label="Search fonts" value={query}
+        onChange={(e) => {
+          setQuery(e.target.value);
+          setActive(null);
+          preview.current?.(null);
+        }}
+        onKeyDown={onKeyDown}
+        role="combobox"
+        aria-expanded
+        aria-controls={listId}
+        aria-activedescendant={active === null ? undefined : `${listId}-${active}`}
+        autoFocus
+      />
+      <ScrollArea
+        ref={list}
+        id={listId}
+        viewportClassName="max-h-[300px]"
+        role="listbox"
+        aria-label="Fonts"
+        onPointerMove={(event) => {
+          if (event.pointerType === "touch") return; // a finger scrolls the list, a tap picks
+          const last = pointer.current;
+          if (last && last.x === event.clientX && last.y === event.clientY) return;
+          pointer.current = { x: event.clientX, y: event.clientY };
+          byKeys.current = false;
+          highlightAt(event.clientX, event.clientY);
+        }}
+        onWheelCapture={() => (byKeys.current = false)}
+        onScrollCapture={() => {
+          if (!byKeys.current && pointer.current) highlightAt(pointer.current.x, pointer.current.y);
+        }}
+        onPointerLeave={() => {
+          pointer.current = null;
+          if (byKeys.current) return;
+          setActive(null);
+          preview.current?.(null);
+        }}
+      >
         <button
           role="option"
+          id={`${listId}-0`}
+          data-font-row={0}
           aria-selected={!value}
-          className={popupItem(false)}
-          onClick={() => {
-            onChange("");
-            setOpen(false);
-          }}
+          className={popupItem(false, active === 0)}
+          onClick={() => pick("")}
         >
           <span className="text-fg-2">{defaultFont ? `Default (${defaultFont})` : placeholder}</span>
         </button>
@@ -136,16 +235,14 @@ export function FontPicker({
           const isPinned = pinned.includes(family);
           const lastPinned = isPinned && index + 1 < shown.length && !pinned.includes(shown[index + 1]);
           return (
-            <div key={family} role="presentation" className={cn("group relative", lastPinned && "mb-1 border-b border-line-soft pb-1")}>
+            <div key={family} role="presentation" data-font-row={index + 1} className={cn("group relative", lastPinned && "mb-1 border-b border-line-soft pb-1")}>
               <button
                 role="option"
+                id={`${listId}-${index + 1}`}
                 aria-selected={family === value}
-                className={cn(popupItem(family === value), "pr-8")}
+                className={cn(popupItem(family === value, active === index + 1), "pr-8")}
                 style={{ fontFamily: `"${family}"` }}
-                onClick={() => {
-                  onChange(family);
-                  setOpen(false);
-                }}
+                onClick={() => pick(family)}
               >
                 <span className="min-w-0 truncate">{family}</span>
               </button>

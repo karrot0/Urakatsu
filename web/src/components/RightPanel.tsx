@@ -14,6 +14,7 @@ import {
   Move3d,
   EyeOff,
   Image as ImageIcon,
+  ImagePlus,
   Layers3,
   Lock,
   Plus,
@@ -22,7 +23,7 @@ import {
   Trash2,
   Type,
 } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "cn";
 
@@ -34,6 +35,9 @@ import { ActivityPanel } from "./ActivityTrace";
 import { AgentPanel } from "./AgentPanel";
 import { ColorWell, NumberField, RadioMenu, Select, Slider, Tooltip, type Option } from "./primitives";
 import { COMMON_STYLES, STYLES as LETTERING_STYLES, blockFace, styleLabel, useStyles } from "../lettering";
+import { IMAGE_ACCEPT } from "../api/imports";
+import { setFontPreview } from "../fontPreview";
+import { useTextLayout } from "../textLayout";
 import { FontPicker, useDefaultFont } from "./FontPicker";
 import { GradientField } from "./GradientField";
 import { RichTextField } from "./RichTextField";
@@ -119,10 +123,14 @@ function TypeInspector() {
   // Only the properties named here merge into the layer's style, so a guess the pipeline made
   // (a vertical writing mode for vertical Japanese) never becomes the user's choice by accident.
   const apply = (patch: Partial<Typography>) => {
-    if (!block) return;
-    void ws.updateBlock(block.layerId, { typography: { ...typography, ...patch } as Typography, typographyFields: typographyFields(patch) });
+    if (!block) return Promise.resolve();
+    return ws.updateBlock(block.layerId, { typography: { ...typography, ...patch } as Typography, typographyFields: typographyFields(patch) });
   };
   const defaultFont = useDefaultFont();
+  // The size auto-fit chose, so stepping it starts from what is on the page.
+  const layouts = useTextLayout(ws.project?.id, currentPage(ws));
+  const fitted = block && typography.autoFit ? layouts?.[block.layerId]?.font_size : undefined;
+  const size = typography.autoFit ? (fitted ? Math.round(fitted * 2) / 2 : null) : (typography.size ?? null);
   // The block's lettering style: the one chosen for it, else the one matched from the original.
   // It sets the font, weight and slant wherever the block sets none.
   const face = blockFace(useStyles(), block);
@@ -146,7 +154,13 @@ function TypeInspector() {
       </InspectorField>
       <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_40px_52px] gap-1">
         <InspectorField label="Font">
-          <FontPicker value={typography.preferredFont} disabled={disabled} defaultFont={face.family || defaultFont} onChange={(preferredFont) => apply({ preferredFont })} />
+          <FontPicker
+            value={typography.preferredFont}
+            disabled={disabled}
+            defaultFont={face.family || defaultFont}
+            onChange={(preferredFont) => void apply({ preferredFont }).finally(() => setFontPreview(null))}
+            onPreview={(font) => setFontPreview(font === null || !block ? null : { blockId: block.layerId, font })}
+          />
         </InspectorField>
         <InspectorField label="Color">
           <ColorWell size="sm" label="Text color" disabled={disabled} value={rgb(typography.color) ?? "#000000"} onChange={(color) => color && apply({ color: `${color}ff` })} />
@@ -156,17 +170,21 @@ function TypeInspector() {
         </InspectorField>
       </div>
       <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_72px_84px] gap-1">
-        <InspectorField label="Size">
+        <InspectorField label={typography.autoFit ? "Size (auto)" : "Size"}>
           <NumberField
             label="Font size"
             stepper={false}
             disabled={disabled}
-            value={typography.autoFit ? null : (typography.size ?? null)}
+            value={size}
             placeholder="Auto"
             min={0.5}
             max={300}
             step={0.5}
-            onCommit={(size) => (size === null ? apply({ autoFit: true }) : apply({ size, autoFit: false }))}
+            onCommit={(next) => {
+              // Leaving the field as it was keeps the text fitting its box; emptying it goes back to that.
+              if (next === size) return;
+              void (next === null ? apply({ autoFit: true }) : apply({ size: next, autoFit: false }));
+            }}
             suffix={
               <RadioMenu
                 value={typography.autoFit ? "auto" : String(typography.size ?? "")}
@@ -431,8 +449,9 @@ function LayersInspector() {
         <Layers3 size={14} className="text-brand" />
         <h2 className="text-xs font-semibold">Layers</h2>
         <span className="text-xs text-fg-3 tabular-nums">{textCount + rasterCount + 1}</span>
+        <PlaceImageButton />
         <Tooltip content="New layer" side="left">
-          <Button type="button" variant="ghost" size="icon-xs" className="ml-auto" aria-label="New layer" onClick={() => void ws.addRasterLayer()}>
+          <Button type="button" variant="ghost" size="icon-xs" aria-label="New layer" onClick={() => void ws.addRasterLayer()}>
             <Plus size={14} />
           </Button>
         </Tooltip>
@@ -462,7 +481,7 @@ function LayersInspector() {
           const visible = isText ? row.block.visible : row.layer.visible;
           const opacity = (isText ? row.block.opacity : row.layer.opacity) || 1;
           const name = isText ? (row.block.translation || row.block.sourceText || "").trim() || `Text ${row.index + 1}` : row.layer.name;
-          const detail = isText ? roleName(row.block) : row.layer.kind === "cleanup" ? "Cleanup" : row.layer.kind === "edit" ? "Image edit" : row.layer.kind === "watermark" ? "Watermark removal" : row.layer.kind === "decensor" ? "Decensor" : row.layer.kind === "color" ? "Colorization" : "Paint";
+          const detail = isText ? roleName(row.block) : row.layer.kind === "cleanup" ? "Cleanup" : row.layer.kind === "edit" ? "Image edit" : row.layer.kind === "watermark" ? "Watermark removal" : row.layer.kind === "decensor" ? "Decensor" : row.layer.kind === "color" ? "Colorization" : row.layer.kind === "image" ? "Placed image" : "Paint";
           const selected = isText ? ws.blockId === row.id : ws.rasterId === row.id;
           // Text layers display in stored order; raster layers are shown top-most first.
           const siblings = isText ? textCount : rasterCount;
@@ -478,7 +497,7 @@ function LayersInspector() {
                   aria-label={`Edit ${name}`}
                   onClick={() => (isText ? ws.selectBlock(selected ? undefined : row.id) : ws.selectRaster(selected ? undefined : row.id))}
                 >
-                  {isText ? <Type size={14} className="flex-none text-icon-2" /> : <Brush size={14} className="flex-none text-icon-2" />}
+                  {isText ? <Type size={14} className="flex-none text-icon-2" /> : row.layer.kind === "image" ? <ImageIcon size={14} className="flex-none text-icon-2" /> : <Brush size={14} className="flex-none text-icon-2" />}
                   <span className="flex min-w-0 flex-1 flex-col">
                     <span className="truncate">{name}</span>
                     <span className="text-xs text-fg-3">{detail}</span>
@@ -508,6 +527,36 @@ function LayersInspector() {
         })}
       </ScrollArea>
     </section>
+  );
+}
+
+/** Photoshop's Place: a picture from a file over the page, as a layer of its own that keeps its transparency. */
+function PlaceImageButton() {
+  const ws = useWorkspace();
+  const input = useRef<HTMLInputElement>(null);
+  const [placing, setPlacing] = useState(false);
+  return (
+    <>
+      <input
+        ref={input}
+        type="file"
+        accept={IMAGE_ACCEPT}
+        hidden
+        aria-label="Image to place"
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = ""; // the same file can be placed again
+          if (!file) return;
+          setPlacing(true);
+          void ws.placeImage(file).finally(() => setPlacing(false));
+        }}
+      />
+      <Tooltip content="Place image" side="left">
+        <Button type="button" variant="ghost" size="icon-xs" className="ml-auto" aria-label="Place image" disabled={placing} onClick={() => input.current?.click()}>
+          <ImagePlus size={14} />
+        </Button>
+      </Tooltip>
+    </>
   );
 }
 

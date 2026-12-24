@@ -100,6 +100,9 @@ bridge, so no Envoy proxy is needed. Regenerate the stubs with `urakatsu codegen
 - a chapter sidebar with each chapter's pages;
 - a zoomable canvas for editing text blocks (select, move, resize, draw, nudge with the arrow
   keys), with Source, Layers and Rendered views;
+- images placed over a page as layers of their own (**Place image** in the Layers panel), moved, scaled
+  and turned on the canvas; the picture is kept as uploaded and drawn again at each change
+  (`urakatsu/service/placed.py`);
 - a right panel with Properties (type and layers), Activity and the Agent.
 
 Themes are light, dark or system, with a choice of accent and neutral tone. `npm run dev`

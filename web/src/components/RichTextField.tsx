@@ -4,7 +4,7 @@
 
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 
-import { Bold, Italic, RemoveFormatting, Strikethrough, Underline, type LucideIcon } from "lucide-react";
+import { Bold, Italic, Minus, Plus, RemoveFormatting, Strikethrough, Underline, type LucideIcon } from "lucide-react";
 
 import { cn } from "cn";
 
@@ -79,6 +79,30 @@ function pointAt(root: HTMLElement, index: number): [Node, number] {
 const SIZES = ["0.5", "0.75", "0.9", "1", "1.25", "1.5", "2", "3"] as const;
 const SIZE_OPTIONS = SIZES.map((value) => ({ value, label: value === "1" ? "100% (layer size)" : `${Math.round(Number(value) * 100)}%` }));
 
+// One press of the size buttons: 5% of the layer's size.
+const SIZE_STEP = 0.05;
+const MIN_SCALE = 0.1;
+const MAX_SCALE = 10;
+
+/** The text nodes (or the parts of them) between two points in the editor, each on its own. */
+function textBetween(root: HTMLElement, from: number, to: number): Text[] {
+  const range = document.createRange();
+  range.setStart(...pointAt(root, from));
+  range.setEnd(...pointAt(root, to));
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const found: [Text, number, number][] = [];
+  for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+    if (!range.intersectsNode(node)) continue;
+    const start = node === range.startContainer ? range.startOffset : 0;
+    const end = node === range.endContainer ? range.endOffset : node.data.length;
+    if (end > start) found.push([node, start, end]);
+  }
+  return found.map(([node, start, end]) => {
+    if (end < node.data.length) node.splitText(end);
+    return start > 0 ? node.splitText(start) : node;
+  });
+}
+
 /** The family, size and gradient the editor set at a node (em sizes nest, so they multiply). */
 function explicitAt(root: HTMLElement, node: Node | null): { font: string; scale: number; gradient?: Gradient } {
   let font = "";
@@ -107,6 +131,17 @@ const GRADIENT_MARK = "#010203";
 
 const TOOL_BUTTON =
   "grid size-6 cursor-pointer place-items-center rounded-control text-icon-2 transition-colors duration-[20ms] ease-in hover:bg-hover hover:text-icon focus-visible:shadow-focus focus-visible:outline-none aria-pressed:bg-selected aria-pressed:text-fg";
+
+function SizeStep({ label, icon: Icon, disabled, onStep }: { label: string; icon: LucideIcon; disabled?: boolean; onStep: () => void }) {
+  return (
+    <Tooltip content={label}>
+      {/* Keeps the editor's focus and selection, so it can be pressed again and again. */}
+      <button type="button" className={cn(TOOL_BUTTON, "flex-none disabled:opacity-40")} aria-label={label} disabled={disabled} onMouseDown={(event) => event.preventDefault()} onClick={onStep}>
+        <Icon size={12} />
+      </button>
+    </Tooltip>
+  );
+}
 
 export function RichTextField({
   label,
@@ -140,6 +175,7 @@ export function RichTextField({
   onDone?: () => void;
 }) {
   const editor = useRef<HTMLDivElement>(null);
+  const box = useRef<HTMLDivElement>(null);
   // The selection last made in the editor, as character offsets: the colour picker takes focus (which
   // commits, and the editor is drawn again from the saved text), then formats it.
   const selected = useRef<[number, number] | null>(null);
@@ -159,6 +195,8 @@ export function RichTextField({
       node.removeAttribute("color");
     }
   };
+  // The text as it was before a font from the open list was tried on it.
+  const beforePreview = useRef<string | null>(null);
   const value = useRef({ text, styles });
   value.current = { text, styles };
 
@@ -167,7 +205,10 @@ export function RichTextField({
   const shown = JSON.stringify([text, styles.map((s) => [s.start, s.end, s.bold, s.italic, s.underline, s.strikethrough, s.color ?? "", s.font, s.scale ?? 1]), softBreaks ?? []]);
   useEffect(() => {
     const el = editor.current;
-    if (el && document.activeElement !== el) el.innerHTML = toHtml(text, styles, softBreaks);
+    if (el && document.activeElement !== el) {
+      el.innerHTML = toHtml(text, styles, softBreaks);
+      beforePreview.current = null;
+    }
     syncUnderlay();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shown]);
@@ -234,6 +275,25 @@ export function RichTextField({
     }
   };
 
+  /** Shows the selection in a font without setting it; null puts the text back as it was. */
+  const tryFont = (family: string | null) => {
+    const el = editor.current;
+    if (!el || document.activeElement === el) return;
+    if (beforePreview.current !== null) el.innerHTML = beforePreview.current;
+    beforePreview.current = null;
+    const range = selected.current;
+    if (family !== null && range && range[0] !== range[1]) {
+      beforePreview.current = el.innerHTML;
+      for (const node of textBetween(el, ...range)) {
+        const span = document.createElement("span");
+        span.style.fontFamily = family ? `"${family}"` : (overlay?.style?.fontFamily ?? "inherit");
+        node.replaceWith(span);
+        span.append(node);
+      }
+    }
+    syncUnderlay();
+  };
+
   // The browser has no em sizes: mark the selection with its largest size, then turn that into the
   // relative size, divided by any size around it so the run ends up at exactly `scale`.
   const resize = (scale: number) =>
@@ -249,6 +309,13 @@ export function RichTextField({
         if (!span.getAttribute("style")) span.replaceWith(...Array.from(span.childNodes));
       }
     });
+
+  // To the next 5% up or down, from whatever size the selection has.
+  const step = (by: 1 | -1) => {
+    const steps = at.scale / SIZE_STEP;
+    const next = by > 0 ? Math.floor(steps + 1.001) : Math.ceil(steps - 1.001);
+    resize(Math.min(Math.max(Math.round(next * SIZE_STEP * 100) / 100, MIN_SCALE), MAX_SCALE));
+  };
 
   // The browser has no gradient command: colour the selection with a marker, then turn what it marked
   // into gradient spans (or, for none, spans that keep out the gradient around them).
@@ -304,17 +371,28 @@ export function RichTextField({
       </div>
       <div className="flex items-center gap-1">
         <div className="min-w-0 flex-1" onMouseDown={(event) => event.preventDefault()}>
-          <FontPicker value={at.font} placeholder="Layer font" onChange={(family) => format("fontName", family || "inherit")} />
+          <FontPicker
+            value={at.font}
+            placeholder="Layer font"
+            beside={overlay && box}
+            onPreview={tryFont}
+            onChange={(family) => {
+              tryFont(null);
+              format("fontName", family || "inherit");
+            }}
+          />
         </div>
+        <SizeStep label="Smaller text" icon={Minus} disabled={at.scale <= MIN_SCALE} onStep={() => step(-1)} />
         <Select
           size="sm"
-          className="w-[88px] flex-none"
+          className="w-[72px] flex-none"
           label="Text size"
           value={(SIZES.find((size) => Math.abs(Number(size) - at.scale) < 0.01) ?? null) as (typeof SIZES)[number] | null}
           placeholder={`${Math.round(at.scale * 100)}%`}
           options={SIZE_OPTIONS}
           onChange={(value) => resize(Number(value))}
         />
+        <SizeStep label="Larger text" icon={Plus} disabled={at.scale >= MAX_SCALE} onStep={() => step(1)} />
       </div>
     </>
   );
@@ -386,7 +464,7 @@ export function RichTextField({
 
   if (overlay) {
     return (
-      <div className={cn("relative h-full w-full", overlay.boxClassName)}>
+      <div ref={box} className={cn("relative h-full w-full", overlay.boxClassName)}>
         <div className="absolute bottom-full left-0 mb-1.5 flex w-[264px] flex-col gap-1 rounded-[12px] bg-surface-over p-1 shadow-floating">{toolbar}</div>
         <div className={cn("relative", overlay.className)}>
           {overlay.underlayStyle && (

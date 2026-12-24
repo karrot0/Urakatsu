@@ -245,6 +245,24 @@ class UrakatsuServicer(rpc.UrakatsuServicer):
         return convert.page_to_proto(page)
 
     @guarded
+    async def PlaceImage(self, request, context):
+        page = await asyncio.to_thread(  # decodes and draws the picture: off the event loop, as above
+            self.workspace.place_image,
+            request.project_id,
+            request.page_id,
+            bytes(request.image),
+            request.name or None,
+            request.above_layer_id or None,
+        )
+        return convert.page_to_proto(page)
+
+    @guarded
+    async def SetLayerFrame(self, request, context):
+        frame = [{"x": p.x, "y": p.y} for p in request.frame]
+        page = await asyncio.to_thread(self.workspace.set_layer_frame, request.project_id, request.page_id, request.layer_id, frame)
+        return convert.page_to_proto(page)
+
+    @guarded
     async def DeleteLayer(self, request, context):
         return convert.page_to_proto(self.workspace.delete_layer(request.project_id, request.page_id, request.layer_id))
 

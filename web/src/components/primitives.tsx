@@ -5,7 +5,7 @@
 import { NumberField as NumberFieldPrimitive } from "@base-ui/react/number-field";
 import { cn } from "cn";
 import { Check, Minus, Plus } from "lucide-react";
-import { Fragment, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactElement, type ReactNode, type RefObject } from "react";
 import { HexColorPicker } from "react-colorful";
 
 import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "./ui/context-menu";
@@ -91,9 +91,12 @@ export function Popover({
   open,
   onOpenChange,
   className,
+  anchor,
 }: {
   trigger: ReactElement;
   children: ReactNode;
+  /** What it opens beside, when not its trigger. */
+  anchor?: RefObject<Element | null>;
   side?: "top" | "bottom" | "left" | "right";
   align?: "start" | "center" | "end";
   open?: boolean;
@@ -103,7 +106,7 @@ export function Popover({
   return (
     <PopoverRoot open={open} onOpenChange={onOpenChange ? (next) => onOpenChange(next) : undefined}>
       <PopoverTrigger render={trigger} />
-      <PopoverContent side={side} align={align} className={className}>
+      <PopoverContent side={side} align={align} anchor={anchor} className={className}>
         {children}
       </PopoverContent>
     </PopoverRoot>

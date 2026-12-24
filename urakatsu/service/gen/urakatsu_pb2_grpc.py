@@ -181,6 +181,16 @@ class UrakatsuStub:
                 request_serializer=urakatsu_dot_v1_dot_urakatsu__pb2.AddRasterLayerRequest.SerializeToString,
                 response_deserializer=urakatsu_dot_v1_dot_urakatsu__pb2.Page.FromString,
                 _registered_method=True)
+        self.PlaceImage = channel.unary_unary(
+                '/urakatsu.v1.Urakatsu/PlaceImage',
+                request_serializer=urakatsu_dot_v1_dot_urakatsu__pb2.PlaceImageRequest.SerializeToString,
+                response_deserializer=urakatsu_dot_v1_dot_urakatsu__pb2.Page.FromString,
+                _registered_method=True)
+        self.SetLayerFrame = channel.unary_unary(
+                '/urakatsu.v1.Urakatsu/SetLayerFrame',
+                request_serializer=urakatsu_dot_v1_dot_urakatsu__pb2.SetLayerFrameRequest.SerializeToString,
+                response_deserializer=urakatsu_dot_v1_dot_urakatsu__pb2.Page.FromString,
+                _registered_method=True)
         self.DeleteLayer = channel.unary_unary(
                 '/urakatsu.v1.Urakatsu/DeleteLayer',
                 request_serializer=urakatsu_dot_v1_dot_urakatsu__pb2.TextBlockRef.SerializeToString,
@@ -396,6 +406,18 @@ class UrakatsuServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def PlaceImage(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetLayerFrame(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def DeleteLayer(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -579,6 +601,16 @@ def add_UrakatsuServicer_to_server(servicer, server):
             'AddRasterLayer': grpc.unary_unary_rpc_method_handler(
                     servicer.AddRasterLayer,
                     request_deserializer=urakatsu_dot_v1_dot_urakatsu__pb2.AddRasterLayerRequest.FromString,
+                    response_serializer=urakatsu_dot_v1_dot_urakatsu__pb2.Page.SerializeToString,
+            ),
+            'PlaceImage': grpc.unary_unary_rpc_method_handler(
+                    servicer.PlaceImage,
+                    request_deserializer=urakatsu_dot_v1_dot_urakatsu__pb2.PlaceImageRequest.FromString,
+                    response_serializer=urakatsu_dot_v1_dot_urakatsu__pb2.Page.SerializeToString,
+            ),
+            'SetLayerFrame': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetLayerFrame,
+                    request_deserializer=urakatsu_dot_v1_dot_urakatsu__pb2.SetLayerFrameRequest.FromString,
                     response_serializer=urakatsu_dot_v1_dot_urakatsu__pb2.Page.SerializeToString,
             ),
             'DeleteLayer': grpc.unary_unary_rpc_method_handler(
@@ -1396,6 +1428,60 @@ class Urakatsu:
             target,
             '/urakatsu.v1.Urakatsu/AddRasterLayer',
             urakatsu_dot_v1_dot_urakatsu__pb2.AddRasterLayerRequest.SerializeToString,
+            urakatsu_dot_v1_dot_urakatsu__pb2.Page.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PlaceImage(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/urakatsu.v1.Urakatsu/PlaceImage',
+            urakatsu_dot_v1_dot_urakatsu__pb2.PlaceImageRequest.SerializeToString,
+            urakatsu_dot_v1_dot_urakatsu__pb2.Page.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetLayerFrame(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/urakatsu.v1.Urakatsu/SetLayerFrame',
+            urakatsu_dot_v1_dot_urakatsu__pb2.SetLayerFrameRequest.SerializeToString,
             urakatsu_dot_v1_dot_urakatsu__pb2.Page.FromString,
             options,
             channel_credentials,

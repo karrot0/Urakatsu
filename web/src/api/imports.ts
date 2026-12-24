@@ -15,6 +15,8 @@ export type PageSource = FileList | File[] | DataTransfer;
 const IMAGE = /\.(png|jpe?g|jfif|webp|bmp|gif|tiff?|avif|jxl)$/i;
 const ARCHIVE = /\.(zip|cbz)$/i;
 
+/** One picture (the Layers panel's Place image). */
+export const IMAGE_ACCEPT = "image/*,.avif,.jxl";
 /** What the page pickers accept: images (AVIF and JPEG XL included, which not every browser names as image/*) and comic archives. */
 export const PAGE_ACCEPT = "image/*,.avif,.jxl,.zip,.cbz,application/zip,application/vnd.comicbook+zip";
 

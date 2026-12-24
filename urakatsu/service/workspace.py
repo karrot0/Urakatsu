@@ -56,6 +56,7 @@ from urakatsu.sources import SourceSystems
 from urakatsu.sources.komga import KomgaConnection, KomgaLinks
 from urakatsu.sources.links import SourceLinks
 
+from . import placed
 from .automations import Automations
 from .views import PageView, page_view, parse_rgba
 
@@ -728,15 +729,30 @@ class Workspace:
         with self._render_lock:
             return self._text_layouts.get(key, {})
 
-    def lift(self, project_id: str, page_id: str, layer_id: str, outline: Optional[list[dict[str, float]]] = None) -> dict[str, Any]:
+    def lift(
+        self,
+        project_id: str,
+        page_id: str,
+        layer_id: str,
+        outline: Optional[list[dict[str, float]]] = None,
+        font: Optional[str] = None,
+        cover: bool = False,
+    ) -> dict[str, Any]:
         """A text block lifted off its page as rendered, so the canvas can move it without a render per
         move: the block's own pixels and the page under them (the render without the block), both
         cropped to the block, as PNG data URLs, and where on the page the crop is. With ``outline``, as
-        the block would render with that frame (unsaved): a free-form block turns as its box."""
+        the block would render with that frame (unsaved): a free-form block turns as its box. With
+        ``font``, as it would render in that family ("" for the default). ``cover`` widens the crop
+        over the block as it is now saved, so the pair can lie over the render and hide it there."""
         snapshot = self.session(project_id).snapshot()
-        if outline is not None:
+        if layer_id not in snapshot.text_layers(page_id):
+            raise KeyError(f"page {page_id} has no text layer {layer_id}")
+        if outline is not None or font is not None:
             edit = snapshot.edit()
-            _set_frame(edit, snapshot, layer_id, outline)
+            if outline is not None:
+                _set_frame(edit, snapshot, layer_id, outline)
+            if font is not None:
+                edit.set(layer_id, _typography({"preferred_font": font or None}, snapshot.component(layer_id, c.Typography)))
             with self._draw_lock:
                 frame = self.renderer().render(edit.snapshot(), page_id)
         else:
@@ -745,14 +761,34 @@ class Workspace:
         if layer is None or not layer.is_text():
             raise KeyError(f"text block {layer_id} is not drawn on page {page_id}")
         bounds = layer.bounds
-        left, top = max(math.floor(bounds.x), 0), max(math.floor(bounds.y), 0)
-        right, bottom = min(math.ceil(bounds.x + bounds.width), frame.width), min(math.ceil(bounds.y + bounds.height), frame.height)
+        x0, y0, x1, y1 = bounds.x, bounds.y, bounds.x + bounds.width, bounds.y + bounds.height
+        now = self._drawn(project_id, page_id, snapshot)[0].layer(layer_id) if cover else None
+        if now is not None:
+            x0, y0 = min(x0, now.bounds.x), min(y0, now.bounds.y)
+            x1, y1 = max(x1, now.bounds.x + now.bounds.width), max(y1, now.bounds.y + now.bounds.height)
+        left, top = max(math.floor(x0), 0), max(math.floor(y0), 0)
+        right, bottom = min(math.ceil(x1), frame.width), min(math.ceil(y1), frame.height)
         if right <= left or bottom <= top:
             raise KeyError(f"text block {layer_id} is not drawn on page {page_id}")
         box = (left, top, right, bottom)
         text = replace(frame, layers=[layer]).composite(box)
         under = replace(frame, layers=[other for other in frame.layers if other is not layer]).composite(box)
         return {"x": left, "y": top, "width": right - left, "height": bottom - top, "text": _data_url(text), "under": _data_url(under)}
+
+    def lift_image(self, project_id: str, page_id: str, layer_id: str) -> dict[str, Any]:
+        """The page's art under a placed image and the raster layers over it (empty when there are none),
+        as PNG data URLs, so the canvas can show the image between them while it is moved or scaled."""
+        snapshot = self.session(project_id).snapshot()
+        if layer_id not in snapshot.raster_layers(page_id):
+            raise KeyError(f"page {page_id} has no raster layer {layer_id}")
+        frame, _ = self._drawn(project_id, page_id, snapshot)
+        art = [layer for layer in frame.layers if not layer.is_text()]
+        at = next((i for i, layer in enumerate(art) if layer.entity == layer_id), len(art))
+        over = art[at + 1 :]
+        return {
+            "under": _data_url(replace(frame, layers=art[:at]).composite()),
+            "over": _data_url(replace(frame, layers=over).composite()) if any(layer.presentation.visible for layer in over) else "",
+        }
 
     def _keep_frame(self, key: tuple[str, str, int], frame, base: Optional[Image.Image] = None) -> None:
         """Keeps a rendered frame for lifting its blocks (hold ``_render_lock``), with the art under its
@@ -905,6 +941,12 @@ class Workspace:
                 return None
             asset = snapshot.asset(layer, "source")
             return (snapshot.blobs.read(asset.blob), asset.media_type, *size) if asset else None
+        if kind.startswith("original:"):
+            layer = kind.removeprefix("original:")
+            asset = snapshot.asset(layer, placed.ORIGINAL) if layer in snapshot.raster_layers(page_id) else None
+            if asset is None:
+                return None
+            return snapshot.blobs.read(asset.blob), asset.media_type, asset.metadata.width or 0, asset.metadata.height or 0
         if kind == "cleanup":
             for layer in snapshot.raster_layers(page_id, c.RasterLayerKind.CLEANUP):
                 asset = snapshot.asset(layer, "source")
@@ -1119,6 +1161,13 @@ class Workspace:
                 metadata=c.AssetMetadata(width=size[0], height=size[1], attributes={}),
             ),
         )
+        layer = snapshot.component(entity, c.RasterLayer) if entity in rasters else None
+        if layer is not None and layer.kind is c.RasterLayerKind.IMAGE:
+            # Painting on a placed image makes it an ordinary paint layer (Photoshop's Rasterize):
+            # drawing it again from the picture would drop the strokes.
+            edit.set(entity, layer.model_copy(update={"kind": c.RasterLayerKind.PAINT}))
+            edit.remove(entity, c.Geometry)
+            edit.remove_asset(entity, placed.ORIGINAL)
         session.commit(edit.finish())
         self.store.touch(project_id)
         return self.page(project_id, page_id)
@@ -1204,6 +1253,51 @@ class Workspace:
         anchor = above or (rasters[-1] if rasters else None)
         entity = edit.add_entity(page_id, At.after(anchor) if anchor else At.START)
         edit.set(entity, c.RasterLayer(origin=c.user(), name=name, kind=c.RasterLayerKind.PAINT))
+        session.commit(edit.finish())
+        self.store.touch(project_id)
+        return self.page(project_id, page_id)
+
+    def place_image(
+        self, project_id: str, page_id: str, data: bytes, name: Optional[str] = None, above: Optional[str] = None
+    ) -> PageView:
+        """Places a picture over the page as a layer of its own, transparency and all (Photoshop's Place):
+        in the middle, at its own size or as large as fits, directly above raster layer ``above`` or
+        above every raster layer."""
+        picture, stored, media_type = placed.read_picture(data)
+        session = self.session(project_id)
+        snapshot = session.snapshot()
+        meta = snapshot.page(page_id)
+        size = (int(meta.width), int(meta.height))
+        rasters = snapshot.raster_layers(page_id)
+        if above is not None and above not in rasters:
+            raise KeyError(f"page {page_id} has no raster layer {above}")
+        edit = snapshot.edit()
+        anchor = above or (rasters[-1] if rasters else None)
+        entity = edit.add_entity(page_id, At.after(anchor) if anchor else At.START)
+        edit.set(entity, c.RasterLayer(origin=c.user(), name=(name or "").strip() or "Image", kind=c.RasterLayerKind.IMAGE))
+        edit.set_asset(
+            entity,
+            placed.ORIGINAL,
+            c.AssetInput(data=stored, media_type=media_type, metadata=c.AssetMetadata(width=picture.width, height=picture.height, attributes={})),
+        )
+        _draw_placed(edit, entity, picture, placed.centred(picture.size, size), size)
+        session.commit(edit.finish())
+        self.store.touch(project_id)
+        return self.page(project_id, page_id)
+
+    def set_layer_frame(self, project_id: str, page_id: str, layer_id: str, frame: list[dict[str, float]]) -> PageView:
+        """Moves, scales or turns a placed image: ``frame`` is where its corners go, from the top left clockwise."""
+        session = self.session(project_id)
+        snapshot = session.snapshot()
+        original = snapshot.asset(layer_id, placed.ORIGINAL) if layer_id in snapshot.raster_layers(page_id) else None
+        if original is None:
+            raise KeyError(f"page {page_id} has no placed image {layer_id}")
+        meta = snapshot.page(page_id)
+        size = (int(meta.width), int(meta.height))
+        corners = placed.checked_frame([(p["x"], p["y"]) for p in frame], size)
+        picture, _, _ = placed.read_picture(snapshot.blobs.read(original.blob))
+        edit = snapshot.edit()
+        _draw_placed(edit, layer_id, picture, corners, size)
         session.commit(edit.finish())
         self.store.touch(project_id)
         return self.page(project_id, page_id)
@@ -1400,6 +1494,20 @@ def _png(image: Image.Image) -> bytes:
     buffer = io.BytesIO()
     image.save(buffer, format="PNG", compress_level=3)
     return buffer.getvalue()
+
+
+def _draw_placed(edit, layer_id: str, picture: Image.Image, corners: list[tuple[float, float]], size: tuple[int, int]) -> None:
+    """Gives a placed image its frame and the page-sized pixels that go with it."""
+    edit.set(layer_id, c.Geometry(points=[c.Point(x=x, y=y) for x, y in corners]))
+    edit.set_asset(
+        layer_id,
+        "source",
+        c.AssetInput(
+            data=_png(placed.draw(picture, corners, size)),
+            media_type="image/png",
+            metadata=c.AssetMetadata(width=size[0], height=size[1], attributes={}),
+        ),
+    )
 
 
 def _set_frame(edit, snapshot: Snapshot, layer_id: str, frame: list[dict[str, float]]) -> None:

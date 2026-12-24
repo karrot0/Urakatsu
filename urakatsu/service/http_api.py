@@ -8,10 +8,12 @@ and returns the rendered page.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -375,11 +377,11 @@ def api_router(ws: Workspace) -> APIRouter:
     # -- text blocks -------------------------------------------------------------------------------------
 
     @router.get("/projects/{project_id}/pages/{page_id}/blocks/{layer_id}/lift")
-    def lift_block(project_id: str, page_id: str, layer_id: str, frame: Optional[str] = None):
-        # ``frame`` ("x,y,x,y,..."): lift the block as it would render with that frame.
+    def lift_block(project_id: str, page_id: str, layer_id: str, frame: Optional[str] = None, font: Optional[str] = None, cover: bool = False):
+        # ``frame`` ("x,y,x,y,..."), ``font``: lift the block as it would render with that frame or font.
         values = [float(v) for v in frame.split(",")] if frame else None
         outline = [{"x": x, "y": y} for x, y in zip(values[::2], values[1::2])] if values else None
-        return guard(ws.lift, project_id, page_id, layer_id, outline)
+        return guard(ws.lift, project_id, page_id, layer_id, outline, font, cover)
 
     @router.patch("/projects/{project_id}/pages/{page_id}/blocks/{layer_id}")
     def update_block(project_id: str, page_id: str, layer_id: str, patch: TextBlockPatch):
@@ -410,6 +412,15 @@ def api_router(ws: Workspace) -> APIRouter:
     @router.put("/projects/{project_id}/pages/{page_id}/rasters/{kind}")
     async def set_raster(project_id: str, page_id: str, kind: str, file: UploadFile = File(...), layer_id: Optional[str] = Form(None)):
         return guard(ws.set_raster_layer, project_id, page_id, kind, layer_id, await file.read())
+
+    @router.post("/projects/{project_id}/pages/{page_id}/images", status_code=201)
+    async def place_image(project_id: str, page_id: str, file: UploadFile = File(...), name: Optional[str] = Form(None)):
+        data = await file.read()
+        return await run_in_threadpool(guard, ws.place_image, project_id, page_id, data, name or Path(file.filename or "").stem)
+
+    @router.get("/projects/{project_id}/pages/{page_id}/layers/{layer_id}/lift")
+    def lift_image(project_id: str, page_id: str, layer_id: str):
+        return guard(ws.lift_image, project_id, page_id, layer_id)
 
     @router.delete("/projects/{project_id}/pages/{page_id}/layers/{layer_id}")
     def delete_layer(project_id: str, page_id: str, layer_id: str):

@@ -14,6 +14,8 @@ from pydantic import BaseModel, Field
 from urakatsu.scene import components as c
 from urakatsu.scene.scene import Snapshot
 
+from .placed import ORIGINAL
+
 
 class PointView(BaseModel):
     x: float
@@ -104,6 +106,8 @@ class RasterLayerView(BaseModel):
     kind: str
     visible: bool = True
     opacity: float = 1.0
+    # A placed image's corners on the page, from its top left clockwise; empty for other layers.
+    frame: list[PointView] = Field(default_factory=list)
 
 
 class TextStyleView(BaseModel):
@@ -298,6 +302,7 @@ def page_view(snapshot: Snapshot, page: str, extra_assets: list[str] | None = No
                 kind=layer.kind.value,
                 visible=visibility.visible if visibility else True,
                 opacity=visibility.opacity if visibility else 1.0,
+                frame=_points(snapshot.component(entity, c.Geometry)) if layer.kind is c.RasterLayerKind.IMAGE else [],
             )
         )
 
@@ -316,6 +321,9 @@ def page_view(snapshot: Snapshot, page: str, extra_assets: list[str] | None = No
         asset = snapshot.asset(raster.id, "source")
         if asset is not None:
             versions[f"layer:{raster.id}"] = asset.blob
+            original = snapshot.asset(raster.id, ORIGINAL)
+            if original is not None:
+                versions[f"original:{raster.id}"] = original.blob
             if raster.kind == "cleanup":
                 versions.setdefault("cleanup", asset.blob)  # the first cleanup layer, as Workspace.asset serves it
     versions["render"] = versions["render-base"] = versions["render-text"] = str(snapshot.revision)

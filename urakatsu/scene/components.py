@@ -267,6 +267,9 @@ class RasterLayerKind(str, Enum):
     # Not in Koharu: the colorization stage's result (``pipeline/stages/colorization.py``), over
     # the Decensor and Cleanup layers so it can be redone or hidden on its own. It draws like paint.
     COLOR = "color"
+    # Not in Koharu: a picture placed over the page (``service/placed.py``), which can be moved,
+    # scaled and turned. It draws like paint.
+    IMAGE = "image"
 
 
 class RasterLayer(Component):

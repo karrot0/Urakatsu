@@ -36,6 +36,8 @@ import { confirm } from "./ConfirmDialog";
 import { cutsChanged, hasRenderableWork, initialCutsFromItems, insertCut, moveCut, removeCut, slicesFromCuts, visibleSliceWindow } from "../webtoonCuts";
 import { Slider } from "./primitives";
 import { useFontFaces } from "../fontFaces";
+import { useFontPreview } from "../fontPreview";
+import { useTextLayout } from "../textLayout";
 import { blockFace, useStyles } from "../lettering";
 import { cssGradient } from "../richText";
 import { AUTO_LEADING, DEFAULT_TYPOGRAPHY, LEADING_STEP_PX, MAX_LEADING, MAX_SIZE, MAX_TRACKING, MIN_LEADING, MIN_SIZE, MIN_TRACKING, TRACKING_STEP, clampTo, typographyFields } from "../typography";
@@ -47,8 +49,9 @@ import { UNIT_CORNERS, distortion, isIdentity, type Warp } from "../warp";
 type Pt = { x: number; y: number };
 type Rect = { x: number; y: number; width: number; height: number };
 type Gesture =
-  | { kind: "move"; id: string; start: Pt; origin: Pt[]; points: Pt[]; copy?: boolean }
-  | { kind: "transform"; id: string; mode: "resize" | "rotate"; handle: number; box: OBox; origin: Pt[]; start: Pt; points: Pt[]; readout: string }
+  // `image`: a placed image rather than a text; it may hang off the page.
+  | { kind: "move"; id: string; start: Pt; origin: Pt[]; points: Pt[]; copy?: boolean; image?: boolean }
+  | { kind: "transform"; id: string; mode: "resize" | "rotate"; handle: number; box: OBox; origin: Pt[]; start: Pt; points: Pt[]; readout: string; image?: boolean }
   | { kind: "text"; start: Pt; rect: Rect }
   | { kind: "pan"; client: Pt; scroll: Pt }
   | { kind: "stroke"; tool: "draw" | "eraser" | "clone" | "remove" | "decensor"; target: HTMLCanvasElement; layer?: RasterLayer }
@@ -60,6 +63,8 @@ type Gesture =
   | { kind: "compare"; bounds: Rect }
   // Rotate View: the view turns as the pointer goes round the page; `from` is the pointer's angle at the press, `base` the view's.
   | { kind: "turn"; center: Pt; from: number; base: number };
+/** What the transform handles hold on to: a text block, or a placed image. */
+type Framed = Pick<TextBlock, "layerId" | "frame">;
 type Selection = { pageId: string; points: Pt[] };
 type Comparison = { selection: Selection; bounds: Rect; url: string; ready: boolean; position: number };
 
@@ -240,6 +245,13 @@ function mapPoints(points: Pt[], from: OBox, to: OBox): Pt[] {
     const local = toLocal(p, from);
     return toWorld({ x: (local.x / from.w) * to.w, y: (local.y / from.h) * to.h }, to);
   });
+}
+
+/** How far a frame may move by `by`: a text stays whole on the page, a placed image keeps its middle on it. */
+function movedBy(origin: Pt[], by: Pt, page: Page, image?: boolean): Pt {
+  const { x, y, width, height } = boundsOf(origin);
+  if (image) return { x: clamp(by.x, -x - width / 2, page.width - x - width / 2), y: clamp(by.y, -y - height / 2, page.height - y - height / 2) };
+  return { x: clamp(by.x, -x, page.width - x - width), y: clamp(by.y, -y, page.height - y - height) };
 }
 
 const degrees = (radians: number) => {
@@ -541,6 +553,8 @@ export function Canvas() {
   const nudgeTimer = useRef<number | undefined>(undefined);
   const updateBlock = useRef(ws.updateBlock);
   updateBlock.current = ws.updateBlock;
+  const setLayerFrame = useRef(ws.setLayerFrame);
+  setLayerFrame.current = ws.setLayerFrame;
 
   const projectId = ws.project?.id;
   // Per-asset cache keys: a stroke changes one layer's version, so the base image is not fetched again.
@@ -549,7 +563,14 @@ export function Canvas() {
   const pageId = page?.id;
   const showLayers = ws.view === "cleanup";
   const rasters = page?.rasterLayers ?? [];
+  const rastersRef = useRef(rasters);
+  rastersRef.current = rasters;
   const paintLayer = [...rasters].reverse().find((layer) => layer.kind === "paint");
+  // Placed images (Photoshop's Place): moved, scaled and turned with the Select tool, wherever they show.
+  const placedLayers = ws.view === "source" ? [] : rasters.filter((layer) => layer.visible && layer.frame.length === 4);
+  const placed = placedLayers.find((layer) => layer.id === ws.rasterId);
+  // The version of each layer on screen in the cleanup view, where a moved image waits for its new pixels.
+  const [layerShown, setLayerShown] = useState<Record<string, string>>({});
   const paintLayerRef = useRef(paintLayer);
   paintLayerRef.current = paintLayer;
 
@@ -628,7 +649,7 @@ export function Canvas() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, pageId, liftId, baseVersion, movingId]);
   // A free-form block lifted as its box would lay it out, for turning it (null when it needs none).
-  const liftAsBox = (block: TextBlock) => {
+  const liftAsBox = (block: Framed) => {
     const { box, quad } = orientedBox(block.frame);
     return projectId && pageId && ws.view === "render" && !missing && !quad ? fetchLift(projectId, pageId, block.layerId, baseVersion, boxCorners(box)) : null;
   };
@@ -658,6 +679,33 @@ export function Canvas() {
     const dy = shownBox.cy + drag.y - lifted.box.cy;
     return `translate(${dx * zoom}px, ${dy * zoom}px) rotate(${shownBox.angle - lifted.box.angle}rad)`;
   };
+
+  // What a render would show before anything is saved: the selected text in the font under the pointer in its
+  // font list, or reflowed in the box being resized. The server draws it, over the render as it is now.
+  const fontPreview = useFontPreview();
+  const reflowed = movingId && movingId !== editing && lift?.id === movingId && pose && !rigid && gesture?.kind !== "move" ? (gesture?.kind === "transform" ? gesture.points : nudge?.points) : undefined;
+  const trying =
+    reflowed && ws.view === "render" && !missing
+      ? { id: movingId!, query: `frame=${frameQuery(reflowed)}` }
+      : fontPreview && fontPreview.blockId === ws.blockId && fontPreview.blockId !== editing
+        ? { id: fontPreview.blockId, query: `font=${encodeURIComponent(fontPreview.font)}` }
+        : null;
+  const tried = useTriedLift(projectId, pageId, baseVersion, trying, missing || ws.view !== "render" || shown === baseVersion);
+
+  // The art under the selected placed image and what lies over it, to show it between them while it moves.
+  const [around, setAround] = useState<(ImageAround & { id: string }) | null>(null);
+  const placedId = placed?.id;
+  useEffect(() => {
+    if (!projectId || !pageId || !placedId || ws.view !== "render" || missing) return;
+    let alive = true;
+    void fetchAround(projectId, pageId, placedId, baseVersion).then((found) => alive && found && setAround({ ...found, id: placedId }));
+    return () => {
+      alive = false;
+    };
+  }, [projectId, pageId, placedId, baseVersion, ws.view, missing]);
+  // Where a placed image is shown while it is dragged, and until the page with it there is on screen.
+  const movingImage = placedLayers.find((layer) => layer.id === ((gesture?.kind === "move" || gesture?.kind === "transform") && gesture.image ? gesture.id : nudge?.id));
+  const imagePoints = movingImage && ((gesture?.kind === "move" || gesture?.kind === "transform") && gesture.image ? gesture.points : nudge?.points);
 
   // A selection belongs to the fill tool and its page.
   useEffect(() => {
@@ -934,11 +982,14 @@ export function Canvas() {
     const saving = { id, origin, points, saving: true };
     nudgeRef.current = saving;
     setNudge(saving);
-    void updateBlock.current(id, { frame: points }).finally(() => setNudge((current) => (current === saving ? { ...saving, saved: true } : current)));
+    const image = rastersRef.current.some((layer) => layer.id === id);
+    void (image ? setLayerFrame.current(id, points) : updateBlock.current(id, { frame: points })).finally(() => setNudge((current) => (current === saving ? { ...saving, saved: true } : current)));
   }, []);
   useEffect(() => {
-    if (nudge?.saved && (shown === baseVersion || missing)) setNudge(null);
-  }, [nudge, shown, baseVersion, missing]);
+    if (!nudge?.saved) return;
+    const layer = showLayers && page?.rasterLayers.some((l) => l.id === nudge.id);
+    if (missing || (layer && page ? layerShown[nudge.id] === assetVersion(page, `layer:${nudge.id}`) : shown === baseVersion)) setNudge(null);
+  }, [nudge, shown, baseVersion, missing, showLayers, page, layerShown]);
 
   const commitNudge = useCallback(() => {
     window.clearTimeout(nudgeTimer.current);
@@ -949,31 +1000,28 @@ export function Canvas() {
     saveFrame(pending.id, pending.origin, pending.points);
   }, [saveFrame]);
 
-  // Moves the selected block by whole page pixels, keeping all of it on the page.
+  // Moves the selected block (or placed image) by whole page pixels, keeping it on the page.
   const nudgeBlock = useCallback(
     (dx: number, dy: number) => {
-      if (!page || !ws.blockId) return false;
-      const block = page.blocks.find((b) => b.layerId === ws.blockId);
+      if (!page) return false;
+      const block: Framed | undefined = ws.blockId ? page.blocks.find((b) => b.layerId === ws.blockId) : placed && { layerId: placed.id, frame: placed.frame };
       if (!block || block.frame.length < 3) return false;
       const pending = nudgeRef.current;
       // Keys pressed while a nudge is saving continue from where the block is shown.
       const base = pending && pending.id === block.layerId ? { ...pending, saving: false, saved: false } : { id: block.layerId, origin: block.frame.map((p) => ({ x: p.x, y: p.y })), points: block.frame.map((p) => ({ x: p.x, y: p.y })) };
-      const xs = base.points.map((p) => p.x);
-      const ys = base.points.map((p) => p.y);
-      const stepX = clamp(dx, -Math.min(...xs), page.width - Math.max(...xs));
-      const stepY = clamp(dy, -Math.min(...ys), page.height - Math.max(...ys));
-      const next = { ...base, points: base.points.map((p) => ({ x: p.x + stepX, y: p.y + stepY })) };
+      const step = movedBy(base.points, { x: dx, y: dy }, page, !ws.blockId);
+      const next = { ...base, points: base.points.map((p) => ({ x: p.x + step.x, y: p.y + step.y })) };
       nudgeRef.current = next; // key repeat can outpace rendering
       setNudge(next);
       window.clearTimeout(nudgeTimer.current);
       nudgeTimer.current = window.setTimeout(commitNudge, NUDGE_COMMIT_MS);
       return true;
     },
-    [page, ws.blockId, commitNudge],
+    [page, ws.blockId, placed, commitNudge],
   );
 
   // A nudge is saved before the selection or the page changes, and when the canvas goes away.
-  useEffect(() => () => commitNudge(), [ws.blockId, page?.id, commitNudge]);
+  useEffect(() => () => commitNudge(), [ws.blockId, ws.rasterId, page?.id, commitNudge]);
   useEffect(() => () => window.clearTimeout(nudgeTimer.current), []);
 
   // Keyboard: the shortcuts from Settings (tools, fit, undo/redo, nudge), space-to-pan, views, delete.
@@ -1455,7 +1503,11 @@ export function Canvas() {
       return;
     }
     if (ws.tool === "select") {
+      // A press on a placed image picks it up; anywhere else lets go of what is selected.
+      const image = [...placedLayers].reverse().find((layer) => insidePolygon(point, layer.frame));
+      if (image) return startImageMove(event, image);
       ws.selectBlock(undefined);
+      if (placed) ws.selectRaster(undefined);
       return;
     }
     if (ws.tool === "rotate") {
@@ -1573,6 +1625,7 @@ export function Canvas() {
     lastPress.current = { id: block.layerId, at: now };
     if (previous && previous.id === block.layerId && now - previous.at < DOUBLE_PRESS_MS) {
       lastPress.current = null;
+      event.preventDefault(); // the mousedown that follows would take the focus from the editor just opened
       // The Type tool types into it, as a double click with Photoshop's Move tool picks it.
       ws.selectBlock(block.layerId);
       ws.setTool("text");
@@ -1585,6 +1638,16 @@ export function Canvas() {
     dragDelta.current = { x: 0, y: 0 };
     // With Alt held at the press the drag carries a copy, as Photoshop's Move tool does; the block stays.
     setGesture({ kind: "move", id: block.layerId, start: toImage(event), origin, points: origin, copy: event.altKey || undefined });
+  };
+
+  const startImageMove = (event: ReactPointerEvent, layer: RasterLayer) => {
+    if (event.button !== 0 || ws.tool !== "select" || spaceHeld) return;
+    event.stopPropagation();
+    ws.selectRaster(layer.id);
+    svg.current?.setPointerCapture(event.pointerId);
+    // From where it is shown, which may be ahead of the saved frame.
+    const origin = (nudge?.id === layer.id ? nudge.points : layer.frame).map((p) => ({ x: p.x, y: p.y }));
+    setGesture({ kind: "move", id: layer.id, start: toImage(event), origin, points: origin, image: true });
   };
 
   // Text being typed moves with a drag from just outside it, or with Ctrl held (the editor's own press is the caret's).
@@ -1615,7 +1678,7 @@ export function Canvas() {
     });
   };
 
-  const startTransform = (event: ReactPointerEvent, block: TextBlock, mode: "resize" | "rotate", handle: number) => {
+  const startTransform = (event: ReactPointerEvent, block: Framed, mode: "resize" | "rotate", handle: number) => {
     if (event.button !== 0 || block.frame.length < 3) return;
     event.stopPropagation();
     svg.current?.setPointerCapture(event.pointerId);
@@ -1629,7 +1692,7 @@ export function Canvas() {
       const key = `${pageId}/${block.layerId}@${baseVersion}#box`;
       void turning.then((found) => found && movingRef.current === block.layerId && setLift({ ...found, id: block.layerId, key, box, quad: true }));
     }
-    setGesture({ kind: "transform", id: block.layerId, mode, handle, box, origin, start: toImage(event), points: origin, readout: "" });
+    setGesture({ kind: "transform", id: block.layerId, mode, handle, box, origin, start: toImage(event), points: origin, readout: "", image: rasters.some((layer) => layer.id === block.layerId) || undefined });
   };
 
   // Free transform: a corner of the box drags freely (Photoshop's Ctrl-drag), or with Alt in perspective.
@@ -1699,12 +1762,14 @@ export function Canvas() {
       setTurn(Math.atan2(Math.sin(angle), Math.cos(angle)));
     } else if (gesture.kind === "move" && page) {
       // Keep the whole block on the page, as the arrow keys do; Shift keeps the drag along an axis or a diagonal.
-      const xs = gesture.origin.map((p) => p.x);
-      const ys = gesture.origin.map((p) => p.y);
       const by = { x: point.x - gesture.start.x, y: point.y - gesture.start.y };
       const along = event.shiftKey ? stepped(by) : by;
-      const dx = clamp(along.x, -Math.min(...xs), page.width - Math.max(...xs));
-      const dy = clamp(along.y, -Math.min(...ys), page.height - Math.max(...ys));
+      const { x: dx, y: dy } = movedBy(gesture.origin, along, page, gesture.image);
+      if (gesture.image) {
+        // Whole pixels: an image at its own size stays as sharp as it was placed.
+        setGesture({ ...gesture, points: gesture.origin.map((p) => ({ x: p.x + Math.round(dx), y: p.y + Math.round(dy) })) });
+        return;
+      }
       dragDelta.current = { x: dx, y: dy };
       if (dragLayer.current) dragLayer.current.style.transform = `translate(${dx * zoom}px, ${dy * zoom}px)`;
       if (editorLayer.current) editorLayer.current.style.transform = `translate(${dx * zoom}px, ${dy * zoom}px)`;
@@ -1719,7 +1784,8 @@ export function Canvas() {
         const turned = { ...box, angle };
         setGesture({ ...gesture, points: mapPoints(gesture.origin, box, turned), readout: `${degrees(angle)}°` });
       } else {
-        const next = resizeBox(box, gesture.handle, clampPoint(point), event.shiftKey, event.altKey);
+        // A placed image keeps its proportions unless Shift is held, as in Photoshop's Free Transform; text reflows in its box.
+        const next = resizeBox(box, gesture.handle, gesture.image ? point : clampPoint(point), gesture.image ? !event.shiftKey : event.shiftKey, event.altKey);
         setGesture({ ...gesture, points: mapPoints(gesture.origin, box, next), readout: `${Math.round(next.w)} × ${Math.round(next.h)}` });
       }
     } else if (gesture.kind === "distort") {
@@ -1804,7 +1870,7 @@ export function Canvas() {
       if (page && closed && bounds.width >= MIN_SELECTION && bounds.height >= MIN_SELECTION) setSelection({ pageId: page.id, points: gesture.points });
       return;
     }
-    if (gesture.kind === "move") {
+    if (gesture.kind === "move" && !gesture.image) {
       const { x: dx, y: dy } = dragDelta.current;
       // The editor's own drag shows through the saved frame (the nudge) from here on.
       if (editorLayer.current) editorLayer.current.style.transform = "";
@@ -1980,6 +2046,14 @@ export function Canvas() {
                     onLoad={() => setShown(urlVersion.current)}
                   />
                 )}
+                {!showLayers && movingImage && imagePoints && (
+                  // A placed image being moved, between the art under it and the layers over it; the text goes on top.
+                  <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]" aria-hidden>
+                    {around?.id === movingImage.id && <img className="absolute inset-0 h-full w-full max-w-none select-none" src={around.under} alt="" draggable={false} />}
+                    <PlacedPicture projectId={projectId!} page={page} layer={movingImage} points={imagePoints} zoom={zoom} />
+                    {around?.id === movingImage.id && around.over && <img className="absolute inset-0 h-full w-full max-w-none select-none" src={around.over} alt="" draggable={false} />}
+                  </div>
+                )}
                 {url && textUrl && urlPage === page.id && (
                   // The render's text as vectors over the art, drawn at the zoomed size rather than scaled up from the page's pixels.
                   <img
@@ -1994,17 +2068,25 @@ export function Canvas() {
                 )}
                 {showLayers &&
                   rasters.map((layer) => (
-                    <LayerCanvas
-                      key={layer.id}
-                      page={page}
-                      layer={layer}
-                      projectId={ws.project!.id}
-                      version={assetVersion(page, `layer:${layer.id}`)}
-                      register={(canvas) => {
-                        if (canvas) layerCanvases.current.set(layer.id, canvas);
-                        else layerCanvases.current.delete(layer.id);
-                      }}
-                    />
+                    <Fragment key={layer.id}>
+                      <LayerCanvas
+                        page={page}
+                        layer={layer}
+                        moving={layer.id === movingImage?.id}
+                        onShown={(version) => setLayerShown((current) => (current[layer.id] === version ? current : { ...current, [layer.id]: version }))}
+                        projectId={ws.project!.id}
+                        version={assetVersion(page, `layer:${layer.id}`)}
+                        register={(canvas) => {
+                          if (canvas) layerCanvases.current.set(layer.id, canvas);
+                          else layerCanvases.current.delete(layer.id);
+                        }}
+                      />
+                      {layer.id === movingImage?.id && imagePoints && (
+                        <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]" aria-hidden>
+                          <PlacedPicture projectId={projectId!} page={page} layer={layer} points={imagePoints} zoom={zoom} />
+                        </div>
+                      )}
+                    </Fragment>
                   ))}
                 <canvas ref={pendingPaint} className={layerCanvasClass} width={page.width} height={page.height} />
                 <canvas ref={mask} className={cn(layerCanvasClass, "opacity-[0.45]")} width={page.width} height={page.height} />
@@ -2053,6 +2135,14 @@ export function Canvas() {
                       )}
                     </div>
                   ))}
+                {tried && !lifted && (
+                  // The text as it would render, over the render as it is now (the other views show no text to hide).
+                  <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]" aria-hidden data-text-preview>
+                    {(ws.view === "render" && !missing ? [tried.under, tried.text] : [tried.text]).map((src, i) => (
+                      <img key={i} className="absolute max-w-none select-none" src={src} alt="" draggable={false} style={{ left: tried.x * zoom, top: tried.y * zoom, width: tried.width * zoom, height: tried.height * zoom }} />
+                    ))}
+                  </div>
+                )}
                 {lifted && (
                   // The moving or turning block's text lifted off the render, over the render as it is without it.
                   <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]" aria-hidden>
@@ -2099,6 +2189,16 @@ export function Canvas() {
                     startBend={startBend}
                     hoverBlock={hoverBlock}
                   />
+                  {placed && ws.tool === "select" && (
+                    <ImageOverlay
+                      layer={placed}
+                      points={movingImage?.id === placed.id && imagePoints ? imagePoints : placed.frame}
+                      zoom={zoom}
+                      startMove={startImageMove}
+                      startTransform={startTransform}
+                      readout={gesture?.kind === "transform" && gesture.image ? gesture.readout : undefined}
+                    />
+                  )}
                   {ws.tool === "clone" && cloneSource?.pageId === page.id && (
                     // Where the stamp copies from: the source, and while painting the point under the brush's sample.
                     <g ref={cloneMark} className="pointer-events-none" transform={`translate(${cloneSource.at.x} ${cloneSource.at.y})`}>
@@ -2715,29 +2815,6 @@ function fittedSize(text: string, width: number, height: number): number {
   return clamp(Math.sqrt((width * height) / (characters * 0.6 * 1.2)), 10, 72);
 }
 
-/** How the render laid out a text block: the size auto-fit chose and where its lines (or columns) start. */
-type BlockLayout = { font_size: number; line_starts: number[]; writing_mode: string };
-
-const textLayouts = new Map<string, Promise<Record<string, BlockLayout>>>();
-
-/** The page's text layout as rendered at its current revision (the service renders it if need be). */
-function useTextLayout(projectId: string, page: Page): Record<string, BlockLayout> | null {
-  const key = `${projectId}/${page.id}@${page.revision}`;
-  const [layouts, setLayouts] = useState<{ key: string; value: Record<string, BlockLayout> } | null>(null);
-  useEffect(() => {
-    let alive = true;
-    if (!textLayouts.has(key)) {
-      const url = `/api/v1/projects/${encodeURIComponent(projectId)}/pages/${encodeURIComponent(page.id)}/text-layout?v=${page.revision}`;
-      textLayouts.set(key, fetch(url).then((response) => (response.ok ? response.json() : {})).catch(() => ({})));
-    }
-    void textLayouts.get(key)!.then((value) => alive && setLayouts({ key, value }));
-    return () => {
-      alive = false;
-    };
-  }, [key, projectId, page.id, page.revision]);
-  return layouts?.key === key ? layouts.value : (layouts?.value ?? null);
-}
-
 /** A text block lifted off its page as rendered (the service's lift): its pixels and the page under them, as data URLs, and where they go. */
 type Lift = { x: number; y: number; width: number; height: number; text: string; under: string };
 
@@ -2758,6 +2835,80 @@ function fetchLift(projectId: string, pageId: string, layerId: string, version: 
     if (lifts.size > 8) lifts.delete(lifts.keys().next().value!);
   }
   return found;
+}
+
+const frameQuery = (points: readonly Pt[]) => points.map((p) => `${Math.round(p.x * 100) / 100},${Math.round(p.y * 100) / 100}`).join(",");
+
+/**
+ * The text of `change` as it would render with it (`query`: a font or a frame), with the page under it, wide
+ * enough to hide the text as it renders now. One request goes at a time and the newest change next, so a fast
+ * drag or a scroll down the font list shows what the server can keep up with. After the change is over, the
+ * last picture stays until the page's own render is on screen (`settled`).
+ */
+function useTriedLift(projectId: string | undefined, pageId: string | undefined, version: string, change: { id: string; query: string } | null, settled: boolean): Lift | null {
+  const [tried, setTried] = useState<(Lift & { id: string }) | null>(null);
+  const wanted = useRef<{ id: string; url: string } | null>(null);
+  const busy = useRef(false);
+  const url =
+    change && projectId && pageId
+      ? `/api/v1/projects/${encodeURIComponent(projectId)}/pages/${encodeURIComponent(pageId)}/blocks/${encodeURIComponent(change.id)}/lift?cover=1&${change.query}&v=${encodeURIComponent(version)}`
+      : null;
+  const id = change?.id;
+  useEffect(() => {
+    wanted.current = url && id ? { id, url } : null;
+    if (!wanted.current || busy.current) return;
+    busy.current = true;
+    void (async () => {
+      let done: string | undefined;
+      while (wanted.current && wanted.current.url !== done) {
+        const next: { id: string; url: string } = wanted.current;
+        done = next.url;
+        const found: Lift | null = await fetch(next.url).then((response) => (response.ok ? response.json() : null)).catch(() => null);
+        if (found) await Promise.all([decoded(found.under), decoded(found.text)]);
+        // Shown even when a newer one is wanted by now, but not once the change is over or on another text.
+        if (wanted.current?.id === next.id) setTried(found && { ...found, id: next.id });
+      }
+      busy.current = false;
+    })();
+  }, [url, id]);
+  useEffect(() => {
+    if (!url && settled) setTried(null);
+  }, [url, settled]);
+  useEffect(() => () => setTried(null), [pageId]);
+  return tried && (!id || tried.id === id) ? tried : null;
+}
+
+/** The page's art under a placed image, and the layers over it ("" for none), as data URLs. */
+type ImageAround = { under: string; over: string };
+
+const arounds = new Map<string, Promise<ImageAround | null>>();
+
+function fetchAround(projectId: string, pageId: string, layerId: string, version: string): Promise<ImageAround | null> {
+  const key = `${projectId}/${pageId}/${layerId}@${version}`;
+  let found = arounds.get(key);
+  if (!found) {
+    const url = `/api/v1/projects/${encodeURIComponent(projectId)}/pages/${encodeURIComponent(pageId)}/layers/${encodeURIComponent(layerId)}/lift`;
+    found = fetch(url).then((response) => (response.ok ? response.json() : null)).catch(() => null);
+    arounds.set(key, found);
+    if (arounds.size > 2) arounds.delete(arounds.keys().next().value!); // whole pages
+  }
+  return found;
+}
+
+/** A placed image's picture in the frame `points`, drawn by the browser. */
+function PlacedPicture({ projectId, page, layer, points, zoom }: { projectId: string; page: Page; layer: RasterLayer; points: Pt[]; zoom: number }) {
+  const [tl, tr, , bl] = points;
+  // A 100 px square stretched onto the frame's sides.
+  const side = (from: Pt, to: Pt) => `${((to.x - from.x) * zoom) / 100}, ${((to.y - from.y) * zoom) / 100}`;
+  return (
+    <img
+      className="absolute top-0 left-0 max-w-none origin-top-left select-none"
+      src={assetHref(projectId, page.id, `original:${layer.id}`, assetVersion(page, `original:${layer.id}`))}
+      alt=""
+      draggable={false}
+      style={{ width: 100, height: 100, opacity: layer.opacity || 1, transform: `matrix(${side(tl, tr)}, ${side(tl, bl)}, ${tl.x * zoom}, ${tl.y * zoom})` }}
+    />
+  );
 }
 
 /**
@@ -2803,10 +2954,14 @@ function CanvasTextEditor({
   const align = { Start: "left", Center: "center", End: "right", Justify: "justify" }[typography?.alignment ?? ""] ?? "center";
   // A block's style sets its font, weight and slant where the block sets none, as the renderer does.
   const face = blockFace(useStyles(), block);
-  const family = typography?.preferredFont || face.family || defaultFont;
+  const preview = useFontPreview();
+  const family = (preview?.blockId === block.layerId ? preview.font : typography?.preferredFont) || face.family || defaultFont;
   useFontFaces([family, ...block.translationStyles.map((style) => style.font)]);
   if (!layouts && !waited) return null;
 
+  // Lines broken by hand that the render keeps as they are: they do not wrap here either (the box has a margin the render has not).
+  const characters = Array.from(text);
+  const held = typography?.autoFit !== false && text.includes("\n") && !!layout?.line_starts.length && layout.line_starts.every((start) => start === 0 || characters[start - 1] === "\n");
   const strokeWidth = typography?.strokeWidth ?? 0;
   const strokeColor = typography?.strokeColor ?? "#ffffffff";
   const stroke = strokeWidth > 0 && (strokeColor.length !== 9 || strokeColor.slice(7) !== "00" || !!typography?.strokeGradient);
@@ -2864,7 +3019,7 @@ function CanvasTextEditor({
         onDone={onDone}
         overlay={{
           boxClassName: "flex items-center justify-center",
-          className: vertical ? "h-full max-w-full" : "w-full max-h-full",
+          className: vertical ? "h-full max-w-full" : held ? "w-max min-w-full max-h-full flex-none" : "w-full max-h-full",
           vertical,
           softBreaks: layout?.line_starts,
           style: {
@@ -2879,6 +3034,7 @@ function CanvasTextEditor({
             fontStyle: (typography?.fontStyle ? typography.fontStyle === "italic" : face.italic) ? "italic" : undefined,
             textAlign: align as CSSProperties["textAlign"],
             writingMode: vertical ? "vertical-rl" : undefined,
+            ...(held ? { whiteSpace: "pre", overflow: "visible" } : {}),
           },
           fillStyle: {
             caretColor: fill ? fill.stops[0].color : color,
@@ -3114,11 +3270,17 @@ function LayerCanvas({
   projectId,
   version,
   register,
+  moving,
+  onShown,
 }: {
   page: Page;
   layer: RasterLayer;
   projectId: string;
   version: string;
+  /** A placed image being moved: its picture is drawn where it goes instead. */
+  moving?: boolean;
+  /** The pixels of `version` are on the canvas. */
+  onShown?: (version: string) => void;
   register: (canvas: HTMLCanvasElement | null) => void;
 }) {
   const ref = useRef<HTMLCanvasElement | null>(null);
@@ -3146,10 +3308,12 @@ function LayerCanvas({
       context.restore();
       pixels.shown = version;
       pixels.markLoaded();
+      onShown?.(version);
     });
     return () => {
       alive = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, page.id, layer.id, version]);
   return (
     <canvas
@@ -3160,7 +3324,7 @@ function LayerCanvas({
       className={layerCanvasClass}
       width={page.width}
       height={page.height}
-      style={{ opacity: layer.visible ? layer.opacity || 1 : 0 }}
+      style={{ opacity: layer.visible && !moving ? layer.opacity || 1 : 0 }}
     />
   );
 }
@@ -3240,7 +3404,7 @@ function Overlays({
   );
 }
 
-type TransformStart = (event: ReactPointerEvent, block: TextBlock, mode: "resize" | "rotate", handle: number) => void;
+type TransformStart = (event: ReactPointerEvent, block: Framed, mode: "resize" | "rotate", handle: number) => void;
 type DistortStart = (event: ReactPointerEvent, block: TextBlock, handle: number) => void;
 
 /** The clone stamp's source mark: a crosshair in a ring, outlined for light and dark art. */
@@ -3255,6 +3419,39 @@ function CloneCrosshair({ zoom }: { zoom: number }) {
       <circle r={r} className="fill-none stroke-black [stroke-width:1.2] [vector-effect:non-scaling-stroke]" />
       <path d={path} className="stroke-black [stroke-width:1.2] [vector-effect:non-scaling-stroke]" />
     </>
+  );
+}
+
+/** The selected placed image's frame: drag it to move, a handle to scale (Shift: freely), just outside a corner to turn. */
+function ImageOverlay({
+  layer,
+  points,
+  zoom,
+  startMove,
+  startTransform,
+  readout,
+}: {
+  layer: RasterLayer;
+  points: Pt[];
+  zoom: number;
+  startMove: (event: ReactPointerEvent, layer: RasterLayer) => void;
+  startTransform: TransformStart;
+  readout?: string;
+}) {
+  const { box } = orientedBox(points);
+  const bounds = boundsOf(points);
+  const framed: Framed = { layerId: layer.id, frame: points as TextBlock["frame"] };
+  return (
+    <g data-placed-image={layer.id}>
+      <polygon
+        className="cursor-move fill-transparent [stroke:var(--overlay-block)] [stroke-width:1.5] [vector-effect:non-scaling-stroke]"
+        points={points.map((p) => `${p.x},${p.y}`).join(" ")}
+        onPointerDown={(event) => startMove(event, layer)}
+      />
+      <RotateHandles block={framed} box={box} zoom={zoom} startTransform={startTransform} />
+      <ResizeHandles block={framed} box={box} zoom={zoom} startTransform={startTransform} />
+      {readout && <TransformReadout text={readout} x={box.cx} y={bounds.y + bounds.height + 10 / zoom} zoom={zoom} />}
+    </g>
   );
 }
 
@@ -3359,23 +3556,7 @@ function BlockOverlay({
               points={boxCorners(box).map((p) => `${p.x},${p.y}`).join(" ")}
             />
           )}
-          {/* Just outside each corner, the pointer turns into a rotate cursor (Photoshop's free transform). */}
-          {CORNERS.map((handle) => {
-            const [u, v] = HANDLES[handle];
-            const at = toWorld({ x: (u * box.w) / 2 + (u * 12) / zoom, y: (v * box.h) / 2 + (v * 12) / zoom }, box);
-            return (
-              <circle
-                key={`rotate-${handle}`}
-                className="fill-transparent"
-                cx={at.x}
-                cy={at.y}
-                r={12 / zoom}
-                style={{ cursor: ROTATE_CURSOR }}
-                onPointerDown={startTransform && ((event) => startTransform(event, block, "rotate", handle))}
-                onPointerEnter={hoverBlock && (() => hoverBlock(block, true))}
-              />
-            );
-          })}
+          <RotateHandles block={block} box={box} zoom={zoom} startTransform={startTransform} onHover={hoverBlock && (() => hoverBlock(block, true))} />
           <ResizeHandles block={block} box={box} zoom={zoom} startTransform={startTransform} />
         </>
       )}
@@ -3398,8 +3579,28 @@ function BendHandle({ at, from, zoom, onPointerDown }: { at: Pt; from: Pt; zoom:
   );
 }
 
+/** Just outside each corner of a box, the pointer turns into a rotate cursor (Photoshop's free transform). */
+function RotateHandles({ block, box, zoom, startTransform, onHover }: { block: Framed; box: OBox; zoom: number; startTransform?: TransformStart; onHover?: () => void }) {
+  return CORNERS.map((handle) => {
+    const [u, v] = HANDLES[handle];
+    const at = toWorld({ x: (u * box.w) / 2 + (u * 12) / zoom, y: (v * box.h) / 2 + (v * 12) / zoom }, box);
+    return (
+      <circle
+        key={`rotate-${handle}`}
+        className="fill-transparent"
+        cx={at.x}
+        cy={at.y}
+        r={12 / zoom}
+        style={{ cursor: ROTATE_CURSOR }}
+        onPointerDown={startTransform && ((event) => startTransform(event, block, "rotate", handle))}
+        onPointerEnter={onHover}
+      />
+    );
+  });
+}
+
 /** The eight resize handles of a box: corners are small squares, edges bars lying along their edge. */
-function ResizeHandles({ block, box, zoom, startTransform, keepFocus }: { block: TextBlock; box: OBox; zoom: number; startTransform?: TransformStart; keepFocus?: boolean }) {
+function ResizeHandles({ block, box, zoom, startTransform, keepFocus }: { block: Framed; box: OBox; zoom: number; startTransform?: TransformStart; keepFocus?: boolean }) {
   const turn = (box.angle * 180) / Math.PI;
   return (
     <>

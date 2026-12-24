@@ -43,6 +43,8 @@ service Urakatsu {
   rpc MoveLayer(MoveLayerRequest) returns (Page);
   rpc SetRasterLayer(SetRasterLayerRequest) returns (Page);
   rpc AddRasterLayer(AddRasterLayerRequest) returns (Page);
+  rpc PlaceImage(PlaceImageRequest) returns (Page);
+  rpc SetLayerFrame(SetLayerFrameRequest) returns (Page);
   rpc DeleteLayer(TextBlockRef) returns (Page);
 
   rpc Run(RunRequest) returns (stream ProgressEvent);
@@ -284,9 +286,10 @@ message Region {
 message RasterLayer {
   string id = 1;
   string name = 2;
-  string kind = 3;                  // cleanup | paint
+  string kind = 3;                  // cleanup | paint | edit | watermark | decensor | color | image
   bool visible = 4;
   double opacity = 5;
+  repeated Point frame = 6;         // a placed image's corners, from its top left clockwise
 }
 
 message LayerVisibilityRequest {
@@ -304,6 +307,24 @@ message AddRasterLayerRequest {
   string page_id = 2;
   string name = 3;
   string above_layer_id = 4;
+}
+
+// Places a picture over the page as a layer of its own, keeping its transparency (Photoshop's Place):
+// in the middle of the page, at its own size or as large as fits.
+message PlaceImageRequest {
+  string project_id = 1;
+  string page_id = 2;
+  bytes image = 3;                  // the file: PNG, JPEG, WebP, ...
+  string name = 4;
+  string above_layer_id = 5;        // as in AddRasterLayerRequest
+}
+
+// Moves, scales or turns a placed image: where its four corners go, from the top left clockwise.
+message SetLayerFrameRequest {
+  string project_id = 1;
+  string page_id = 2;
+  string layer_id = 3;
+  repeated Point frame = 4;
 }
 
 // Moves a layer among its siblings; positive delta draws it later (on top).
